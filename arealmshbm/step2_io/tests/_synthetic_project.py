@@ -32,7 +32,7 @@ from arealmshbm.step2_pipeline.config import Step2Config
 
 def make_project(root: Path, *, S: int = 2, T: int = 2, n_h: int = 9,
                  L_h: int = 3, D: int = 11, n_grad: int = 4,
-                 grad_fmt: str = "npy", mw: Sequence[int] = (0, 4),
+                 mw: Sequence[int] = (0, 4),
                  break_mw: bool = False, seed: int = 0,
                  bold: Optional[np.ndarray] = None,
                  boundary: Optional[Tuple[np.ndarray, np.ndarray]] = None,
@@ -76,14 +76,8 @@ def make_project(root: Path, *, S: int = 2, T: int = 2, n_h: int = 9,
         else:
             g = np.asarray(grad[s - 1], dtype=np.float32)
             lh, rh = g[:n_h], g[n_h:]
-        if grad_fmt == "npy":
-            np.save(gdir / f"lh_emb_{n_grad}_distance_matrix.npy", lh)
-            np.save(gdir / f"rh_emb_{n_grad}_distance_matrix.npy", rh)
-        else:
-            sio.savemat(gdir / f"lh_emb_{n_grad}_distance_matrix.mat",
-                        {"emb": lh})
-            sio.savemat(gdir / f"rh_emb_{n_grad}_distance_matrix.mat",
-                        {"emb": rh})
+        np.save(gdir / f"lh_emb_{n_grad}_distance_matrix.npy", lh)
+        np.save(gdir / f"rh_emb_{n_grad}_distance_matrix.npy", rh)
         grads.append(np.concatenate([lh[:, :n_grad], rh[:, :n_grad]], axis=0))
 
     (root / "group").mkdir(parents=True, exist_ok=True)

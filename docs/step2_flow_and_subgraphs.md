@@ -165,7 +165,7 @@ Step2Pipeline.run(cfg)                                                [arealmshb
 │   ├── read_cohort(project_dir/cohort.json)                          data_io/cohort
 │   ├── SubjectProfileLoader (cohort.subjects[].profile_b2nd)         step2_io/subject_loaders
 │   ├── SubjectGradientLoader (cohort.subjects[].gradient_*)          step2_io/subject_loaders
-│   │   (gMSHBM only; sniffs .npy / .mat by suffix)
+│   │   (gMSHBM only; step 0's .npy pair)
 │   ├── load_group_mtc(group.mat)                                     step2_io/load_group_mtc
 │   ├── load_spatial_mask                                             data_io/load_spatial_mask
 │   └── build_step2_boundary_mask                                     step2_init/boundary_mask

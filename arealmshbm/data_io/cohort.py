@@ -449,8 +449,7 @@ def backfill_cohort_json(
     Probes canonical paths to populate artifact fields:
 
     * ``profile_b2nd`` ← ``profiles_raw/sub<S>/sub<S>.profile.b2nd``
-    * ``gradient_lh`` / ``gradient_rh`` ← ``gradients/sub<S>/{lh,rh}_emb_<N>_distance_matrix.{npy,mat}``
-      (prefer .npy; fall back to .mat if only .mat is present)
+    * ``gradient_lh`` / ``gradient_rh`` ← ``gradients/sub<S>/{lh,rh}_emb_<N>_distance_matrix.npy``
 
     Fields whose probe target doesn't exist are left as ``None``.
     Writes the resulting manifest and returns it.
@@ -470,18 +469,12 @@ def backfill_cohort_json(
     for sid in sub_ids:
         b2nd = pd / "profiles_raw" / f"sub{sid}" / f"sub{sid}.profile.b2nd"
         sub_dir = pd / "gradients" / f"sub{sid}"
-        lh_npy = sub_dir / f"lh_emb_{nc}_distance_matrix.npy"
-        lh_mat = sub_dir / f"lh_emb_{nc}_distance_matrix.mat"
-        rh_npy = sub_dir / f"rh_emb_{nc}_distance_matrix.npy"
-        rh_mat = sub_dir / f"rh_emb_{nc}_distance_matrix.mat"
-        lh_grad = lh_npy if lh_npy.exists() else (lh_mat if lh_mat.exists() else None)
-        rh_grad = rh_npy if rh_npy.exists() else (rh_mat if rh_mat.exists() else None)
         cohort_subjects.append(CohortSubject(
             id=sid,
             sessions=sess_ids,
             profile_b2nd=_opt(b2nd),
-            gradient_lh=relpath_or_abs(pd, lh_grad) if lh_grad else None,
-            gradient_rh=relpath_or_abs(pd, rh_grad) if rh_grad else None,
+            gradient_lh=_opt(sub_dir / f"lh_emb_{nc}_distance_matrix.npy"),
+            gradient_rh=_opt(sub_dir / f"rh_emb_{nc}_distance_matrix.npy"),
         ))
 
     run_id = compute_run_id(sub_ids, sess_ids, nc)

@@ -12,8 +12,7 @@ Input artifacts (resolved against project_dir via cohort.json):
     * ``subjects[subid-1].profile_b2nd`` — bitpacked per-subject .b2nd
       (one file, all T sessions).
     * ``subjects[subid-1].gradient_lh`` / ``gradient_rh`` — per-hemi
-      diffusion-embedding (``.npy`` from step0, or ``.mat`` from CBIG
-      MATLAB step0; reader sniffs the suffix).
+      diffusion-embedding ``.npy`` from step 0.
 
 Output shape contract:
     data["series"]       : (N, T, ⌈D/8⌉) uint8 — bit-packed bilateral
@@ -98,42 +97,20 @@ def _read_b2nd_series_packed(b2nd_path: Path,
 
 
 def read_gradient_emb(path: str | Path, n_components: int = 100) -> np.ndarray:
-    """Load a per-hemisphere diffusion-embedding gradient ``.npy`` or
-    ``.mat`` → ``(N_hemi, n_components)`` fp32 C-contig.
+    """Load a per-hemisphere diffusion-embedding gradient ``.npy`` →
+    ``(N_hemi, n_components)`` fp32 C-contig.
 
-    The one gradient reader for steps 2 and 3. Format from the suffix:
-
-      * ``.npy`` — raw fp32 ndarray written by step0. ~6× faster to
-        load than the MATLAB struct path.
-      * ``.mat`` — CBIG MATLAB file with an ``emb`` field. Both v5/v7
-        (``scipy.io.loadmat``) and v7.3 (``h5py``) are supported.
-
-    The cohort.json roster records the exact path step0 wrote; there
-    is no runtime sibling-suffix probing.
+    The one gradient reader for steps 2 and 3; the cohort.json roster
+    records the exact path step 0 wrote.
     """
     p = Path(path)
-    suffix = p.suffix.lower()
-
+    if p.suffix.lower() != ".npy":
+        raise ValueError(
+            f"gradient file must be the .npy step 0 writes; got {p}")
     if not p.exists():
         raise FileNotFoundError(f"gradient file not found: {p}")
 
-    if suffix == ".npy":
-        emb = np.load(p)
-    else:
-        try:
-            from scipy.io import loadmat
-            m = loadmat(p, squeeze_me=False)
-        except (NotImplementedError, ValueError):
-            import h5py
-            with h5py.File(p, "r") as f:
-                if "emb" not in f:
-                    raise KeyError(f"gradient mat missing 'emb' field: {p}")
-                # h5py is transposed wrt MATLAB.
-                emb = np.asarray(f["emb"]).T
-        else:
-            if "emb" not in m:
-                raise KeyError(f"gradient mat missing 'emb' field: {p}")
-            emb = np.asarray(m["emb"])
+    emb = np.load(p)
     if emb.ndim != 2:
         raise ValueError(
             f"gradient emb must be 2-D; got shape {emb.shape} from {p}"

@@ -80,18 +80,6 @@
       "description": "Icosphere downsample factor (CBIG canonical=3.2)."
     },
     {
-      "key": "step0.emb_output_format",
-      "type": "enum",
-      "values": [
-        "npy",
-        "mat",
-        "both"
-      ],
-      "default": "npy",
-      "source": "arealmshbm/step0_pipeline/config.py (Step0Config.emb_output_format)",
-      "description": "Embedding output format (.npy is ~6x faster to read than .mat)."
-    },
-    {
       "key": "step0.save_geodesic_distance",
       "type": "boolean",
       "default": false,

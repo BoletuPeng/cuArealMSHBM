@@ -80,7 +80,6 @@ _VALID_MODES = ("modeA_single", "modeA_batch", "modeB_train_prior")
 _VALID_VARIANTS = ("gMSHBM", "cMSHBM", "dMSHBM")
 _VALID_BACKENDS = ("cpu", "gpu")
 _VALID_NUM_CLUSTERS = (100, 200, 300, 400, 500, 600, 700, 800, 900, 1000)
-_VALID_EMB_FORMATS = ("npy", "mat", "both")
 _VALID_BOLD_CACHE_MODES = ("auto", "eager_bitpacked", "stream")
 
 
@@ -107,14 +106,8 @@ class Step0Knobs:
     watershed_steps: int
     watershed_frac: float
     downsample: float
-    emb_output_format: Literal["npy", "mat", "both"]
     save_geodesic_distance: bool
     save_edge_density: bool
-    # NB: Literal-typed fields are runtime-checked by ``_enum_in`` at
-    # parse time (not by dataclass machinery). Constructing
-    # ``Step0Knobs(emb_output_format="invalid", ...)`` directly bypasses
-    # the check — only the parser is the gate. mypy/pyright catches
-    # static-typo cases.
 
 
 @dataclass(frozen=True)
@@ -143,6 +136,11 @@ class Step2Knobs:
     bold_cache_mode: Literal["auto", "eager_bitpacked", "stream"]
     gpu_cache_safety_margin_gb: float
     verbose: bool
+    # NB: Literal-typed fields are runtime-checked by ``_enum_in`` at
+    # parse time (not by dataclass machinery). Constructing
+    # ``Step2Knobs(bold_cache_mode="invalid", ...)`` directly bypasses
+    # the check — only the parser is the gate. mypy/pyright catches
+    # static-typo cases.
 
 
 @dataclass(frozen=True)
@@ -390,8 +388,6 @@ def _parse_step0(raw: Dict[str, Any]) -> Step0Knobs:
         watershed_steps=_need_in(raw, "step0", "watershed_steps", int),
         watershed_frac=_need_in(raw, "step0", "watershed_frac", float),
         downsample=_need_in(raw, "step0", "downsample", float),
-        emb_output_format=_enum_in(raw, "step0", "emb_output_format",
-                                   _VALID_EMB_FORMATS),
         save_geodesic_distance=_need_in(raw, "step0", "save_geodesic_distance",
                                         bool),
         save_edge_density=_need_in(raw, "step0", "save_edge_density", bool),
@@ -508,8 +504,6 @@ def _parse_step3(raw: Dict[str, Any]) -> Step3Knobs:
 # meaningless for FC binarization, not a user-tuning question).
 # ─────────────────────────────────────────────────────────────────────
 def _validate_step0(k: Step0Knobs) -> None:
-    # Enum check on emb_output_format already fired at parse time via
-    # ``_enum_in`` — this validator only handles range / positivity.
     for name in ("sub_FC", "sub_verts", "block_a", "block_b",
                  "watershed_steps"):
         if getattr(k, name) <= 0:

@@ -11,8 +11,8 @@ Public API — used by Step2Pipeline.load_inputs:
                              scratch slot. Per-session demean +
                              L2-row-norm runs in a fused numba kernel.
     SubjectGradientLoader  — per-subject diffusion-embedding loader.
-                             Same cohort.json contract; sniffs .npy /
-                             .mat by suffix on the cohort path.
+                             Same cohort.json contract; reads step 0's
+                             ``.npy`` pair.
     load_group_mtc         — read step-1 ``group.mat``.
 
 Public API — used by Step2Pipeline.load_inputs_sparse (backend='gpu'):

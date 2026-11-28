@@ -341,7 +341,7 @@ class Step0Pipeline:
       * ``__init__(cfg)``                       — store config; no IO.
       * ``load_inputs() -> Step0Inputs``         — read fsaverage6 meshes + neighbors.
       * ``run(inputs=None) -> Step0Result``      — execute subgraphs A→B→C→D.
-      * ``save(result)``                         — write .mat / .npy artifacts.
+      * ``save(result)``                         — write the .npy artifacts.
       * ``close()``                              — drop refs; on gpu, free the CuPy pools.
 
     Pipeline is also a context manager.
@@ -875,11 +875,6 @@ class Step0Pipeline:
             edge_density.npy                                 (N_cortex,) fp32 — opt-in
             {lh,rh}_gradient_distance_matrix.npy             (N_down, N_down) fp32  — opt-in
             {lh,rh}_emb_<num_comp>_distance_matrix.npy       (N_full, num_comp) fp32
-            {lh,rh}_emb_<num_comp>_distance_matrix.mat       (N_full, num_comp) fp32 — key 'emb'
-
-        Which emb format(s) are written is controlled by
-        ``cfg.emb_output_format`` (``'npy'`` default, ``'mat'`` the CBIG
-        MATLAB format, ``'both'`` for validation).
 
         The ``gradient_distance_matrix.npy`` pair is gated by
         ``cfg.save_geodesic_distance`` (default False) — these are
@@ -904,18 +899,10 @@ class Step0Pipeline:
             np.save(out_dir / "lh_gradient_distance_matrix.npy", result.lh_dist)
             np.save(out_dir / "rh_gradient_distance_matrix.npy", result.rh_dist)
 
-        emb_fmt = self.cfg.emb_output_format
-        if emb_fmt in ("npy", "both"):
-            lh_npy = out_dir / f"lh_emb_{nc}_distance_matrix.npy"
-            rh_npy = out_dir / f"rh_emb_{nc}_distance_matrix.npy"
-            np.save(lh_npy, result.lh_emb_up, allow_pickle=False)
-            np.save(rh_npy, result.rh_emb_up, allow_pickle=False)
-        if emb_fmt in ("mat", "both"):
-            from scipy.io import savemat
-            lh_mat = out_dir / f"lh_emb_{nc}_distance_matrix.mat"
-            rh_mat = out_dir / f"rh_emb_{nc}_distance_matrix.mat"
-            savemat(lh_mat, {"emb": result.lh_emb_up}, do_compression=False)
-            savemat(rh_mat, {"emb": result.rh_emb_up}, do_compression=False)
+        np.save(out_dir / f"lh_emb_{nc}_distance_matrix.npy",
+                result.lh_emb_up, allow_pickle=False)
+        np.save(out_dir / f"rh_emb_{nc}_distance_matrix.npy",
+                result.rh_emb_up, allow_pickle=False)
 
     def run_and_save(self) -> Step0Result:
         result = self.run()

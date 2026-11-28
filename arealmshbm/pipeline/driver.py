@@ -187,10 +187,9 @@ class Pipeline:
     # ─────────────────────────────────────────────────────────────────
     def _run_step0_all_subjects(self) -> None:
         """Step 0: gradients per subject, written to
-        ``project_dir/gradients/sub<id>/{lh,rh}_emb_<N>_distance_matrix.npy``
-        (``.mat`` per ``step0.emb_output_format``). Those files are the
-        hand-off: ``cohort.json`` records their paths and steps 2 and 3
-        read them back.
+        ``project_dir/gradients/sub<id>/{lh,rh}_emb_<N>_distance_matrix.npy``.
+        Those files are the hand-off: ``cohort.json`` records their
+        paths and steps 2 and 3 read them back.
 
         **Pipeline-parallel by subgraph (GPU backend).** The single-
         subject pipeline runs four subgraphs sequentially (A: RSFC

@@ -30,7 +30,7 @@ class Step3Config:
                     project_dir/
                       cohort.json                                (roster + artifacts)
                       profiles_raw/sub<S>/sub<S>.profile.b2nd    (per-subject BOLD)
-                      gradients/sub<S>/{lh,rh}_emb_*.npy|.mat    (per-subject gradient, gMSHBM)
+                      gradients/sub<S>/{lh,rh}_emb_*.npy         (per-subject gradient, gMSHBM)
                       priors/<variant>/[beta<B>/]Params_Final.mat (group prior)
                       spatial_mask/spatial_mask.mat              (spatial prior)
     num_session : T — number of sessions for this subject. Validated

@@ -5,8 +5,7 @@ File I/O leaves shared across the steps.
 Public API:
     fetch_data        — load per-subject bitpacked profile (``.b2nd``
                         via blosc2) + diffusion-embedding gradient
-                        (``.npy`` or ``.mat``, per step 0's
-                        ``emb_output_format``) for one subject (step 3).
+                        (``.npy``) for one subject (step 3).
     load_group_prior  — read Params_Final.mat (mu, theta, epsil, sigma).
     load_spatial_mask — read spatial_mask.mat → (lh, rh) boundary.
     load_avg_mesh     — fsaverage6 mesh loader (vertices, vertexNbors,
