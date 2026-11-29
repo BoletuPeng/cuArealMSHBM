@@ -30,6 +30,10 @@ from arealmshbm.pipeline._progress import (
     ProgressEmitter,
     build_plan_entries,
 )
+from arealmshbm.pipeline.plan import make_run_plan
+
+# The plan that runs every step, and so emits every slot.
+_FULL_PLAN = make_run_plan("modeB_train_prior", "gMSHBM")
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -312,32 +316,43 @@ def test_broken_sink_does_not_raise(tmp_path: Path, capsys) -> None:
 # Plan-builder schema
 # ─────────────────────────────────────────────────────────────────────
 def test_build_plan_entries_mode_a(tmp_path: Path) -> None:
-    """Mode A: no step2 entry. Order is step0×K, step1×K, cohort triple,
-    step3×K — matches the driver's actual execution order."""
-    entries = build_plan_entries(["1", "2", "3"], include_step2=False)
+    """Mode A (gMSHBM): no step2 entry and no ``step1_avg`` /
+    ``step1_ini`` — step 2 is their only reader. Order is step0×K,
+    step1×K, the mask, step3×K — the driver's execution order."""
+    entries = build_plan_entries(
+        ["1", "2", "3"], make_run_plan("modeA_batch", "gMSHBM"))
 
     steps = [e["step"] for e in entries]
     subs = [e["sub_id"] for e in entries]
-    # 3 step0 + 3 step1 + 3 cohort + 3 step3 = 12
-    assert len(entries) == 12
     assert steps == [
         "step0", "step0", "step0",
         "step1", "step1", "step1",
-        "step1_avg", "step1_ini", "step1_mask",
+        "step1_mask",
         "step3", "step3", "step3",
     ]
     assert subs == [
         "1", "2", "3",
         "1", "2", "3",
-        COHORT_SUB_ID, COHORT_SUB_ID, COHORT_SUB_ID,
+        COHORT_SUB_ID,
         "1", "2", "3",
     ]
-    # No step2 entry in Mode A.
-    assert "step2" not in steps
+
+
+@pytest.mark.parametrize("mode,variant", [
+    ("modeA_single", "cMSHBM"), ("modeA_batch", "dMSHBM"),
+    ("modeB_train_prior", "dMSHBM"),
+])
+def test_build_plan_entries_without_step0(mode: str, variant: str) -> None:
+    """A variant that reads no gradient has no step0 row."""
+    plan = make_run_plan(mode, variant)
+    steps = [e["step"] for e in build_plan_entries(["1", "2"], plan)]
+    assert "step0" not in steps
+    assert steps[:2] == ["step1", "step1"]
+    assert ("step2" in steps) == plan.run_step2
 
 
 def test_build_plan_entries_mode_b_has_step2() -> None:
-    entries = build_plan_entries(["1", "2"], include_step2=True)
+    entries = build_plan_entries(["1", "2"], _FULL_PLAN)
     step2_entries = [e for e in entries if e["step"] == "step2"]
     assert len(step2_entries) == 1
     assert step2_entries[0]["sub_id"] == COHORT_SUB_ID
@@ -353,7 +368,7 @@ def test_build_plan_entries_subject_ids_stringified() -> None:
     state-event side. Integer subject ids from
     ``BoldInputs.subject_ids()`` get stringified here so the frontend
     never sees a type-mismatch between plan and state rows."""
-    entries = build_plan_entries([1, 2, 3], include_step2=False)
+    entries = build_plan_entries([1, 2, 3], _FULL_PLAN)
     sub_ids = [e["sub_id"] for e in entries if e["sub_id"] != COHORT_SUB_ID]
     assert all(isinstance(s, str) for s in sub_ids)
     assert set(sub_ids) == {"1", "2", "3"}
@@ -364,7 +379,7 @@ def test_cohort_steps_constant_matches_plan_keys() -> None:
     builder can emit. Keeping the constant in sync with the builder
     means downstream consumers (frontend, log analysers) can rely on
     it as the canonical list."""
-    entries = build_plan_entries(["1"], include_step2=True)
+    entries = build_plan_entries(["1"], _FULL_PLAN)
     emitted_cohort = {
         e["step"] for e in entries if e["sub_id"] == COHORT_SUB_ID
     }

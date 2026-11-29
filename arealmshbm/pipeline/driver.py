@@ -1,12 +1,16 @@
 """driver.py — the unified project-driven pipeline orchestrator.
 
 A single ``Pipeline(project_dir).run()`` call runs every step of a
-project.
+project's plan (:mod:`.plan`): the steps whose output something
+downstream reads, decided by ``mode`` and ``variant`` alone.
 
-Flow per mode::
+Flow::
 
-    modeA_*:  min-input check → step0 (×K) → step1 → step3 (×K)
-    modeB_*:  min-input check → step0 (×K) → step1 → step2 → step3 (×K)
+    min-input check → [step0 (×K)] → step1 → [step2] → step3 (×K)
+
+    step0                   gMSHBM only (its step 2 / step 3 read the gradients)
+    step1 avg + ini_params  Mode B only (step 2 reads group.mat)
+    step2                   Mode B only
 
 Min-input check is the only existence test performed: BOLD files (both
 modes), and (Mode A only) a pre-existing group prior at the
@@ -18,7 +22,7 @@ the project (no HCP/CBIG fallback, no cross-project lookup); Mode B
 produces the prior there itself via step2. The driver does NOT check for intermediate artifacts to skip
 steps — every ``run()`` is naive run-and-overwrite.
 
-Step 1's four subgraphs (generate_profiles, avg_profiles, ini_params,
+Step 1's subgraphs (generate_profiles, avg_profiles, ini_params,
 radius_mask) are called directly via :mod:`pipeline.step1_runners`,
 and the cohort.json write is performed by :mod:`pipeline.cohort_writer`
 right after step 1. Step 0 / 2 / 3 are dispatched through
@@ -26,8 +30,8 @@ their respective per-step ``Pipeline`` classes — those orchestrators
 remain useful boundaries (per-subject lifecycle for step0/3,
 multi-subject EM for step2).
 
-Step 0 hands its gradients over on disk: steps 2 and 3 read each
-subject's two embedding files through the paths ``cohort.json``
+Step 0 hands its gradients over on disk: gMSHBM's steps 2 and 3 read
+each subject's two embedding files through the paths ``cohort.json``
 records, and the driver holds no gradient in memory between steps.
 Step 1's avg profile arrays are threaded subgraph 2 → 3 without a disk
 re-read.
@@ -48,6 +52,7 @@ from ._progress import COHORT_SUB_ID, ProgressEmitter, build_plan_entries
 from .config import PipelineConfig, read_pipeline_config
 from .inputs import BoldInputs, check_bold_files_exist, read_bold_inputs
 from .layout import ProjectLayout
+from .plan import RunPlan
 
 _log = logging.getLogger(__name__)
 
@@ -103,6 +108,7 @@ class Pipeline:
         self.config: PipelineConfig = read_pipeline_config(
             self.layout.pipeline_config_path
         )
+        self.plan: RunPlan = self.config.plan
         self._validate_inputs_vs_config()
         # Frontend progress sink: writes ``<project>/logs/progress.jsonl``.
         # Constructed last so any validation failure above short-
@@ -138,11 +144,12 @@ class Pipeline:
 
     def _check_min_inputs(self) -> Path | None:
         """Raise on missing required inputs. Returns the project-local
-        prior path for Mode A (None for Mode B)."""
+        prior path when the prior is an input (Mode A; ``None`` when
+        step 2 trains it)."""
         # All modes: every BOLD file must exist.
         check_bold_files_exist(self.inputs)
 
-        if self.config.is_mode_a:
+        if not self.plan.run_step2:
             # Mode A reads the prior ONLY from the project-local slot.
             # Staging it there is the project creator's job — the pipeline
             # does not reach into HCP/CBIG or other projects.
@@ -285,11 +292,14 @@ class Pipeline:
                 pass
 
     def _run_step1_all_subjects(self) -> List[Tuple[str, Path]]:
-        """Step 1: drives the four subgraphs directly via step1_runners.
+        """Step 1: drives the subgraphs directly via step1_runners.
 
         The driver owns the subgraph sequence, the inter-subgraph data
         flow (avg profile arrays threaded subgraph 2 → 3 in memory),
-        and the cohort.json write at the end.
+        and the cohort.json write at the end. Subgraphs 2 and 3
+        (``avg_profiles``, ``ini_params``) run only when the plan has
+        step 1's group init: ``group.mat`` is step 2's initialisation
+        and nothing else reads it.
 
         GPU backend: the subgraphs are chained in memory / on device
         (the profile leaf folds each packed session into
@@ -300,7 +310,7 @@ class Pipeline:
         spatial-mask write is synchronous. On CPU the background
         writer carries the group.mat write alone. Part of the
         one-time GPU cost is prewarmed on a daemon thread that
-        :meth:`run` starts before step 0. No subject's packed bytes
+        :meth:`run` starts before the first step. No subject's packed bytes
         outlive its .b2nd write: the average lives in two ``(V_h, D)``
         fp32 device sums, whatever the cohort size.
 
@@ -318,6 +328,7 @@ class Pipeline:
         backend = self.config.backend_step1
         k1 = self.config.step1
         is_gpu = backend == "gpu"
+        group_init = self.plan.run_step1_group_init
 
         # Resolve group labels once for both ini_params + radius_mask
         # (hot Schaefer .annot parse).
@@ -332,7 +343,7 @@ class Pipeline:
         # device while the leaf packs, and the single-subject .b2nd
         # write is joined at the end of the step.
         avg_acc = (make_avg_accumulator(num_sess=len(sessions))
-                   if is_gpu else None)
+                   if is_gpu and group_init else None)
         write_handles: Optional[list] = [] if is_gpu else None
         profile_b2nd_paths = run_generate_profiles(
             project_dir=self.layout.project_dir,
@@ -354,48 +365,53 @@ class Pipeline:
         ini_res = None
         joined = False
         try:
-            # Subgraph 2 — cohort-average across subjects/sessions.
-            # Returns both on-disk paths (cache) and in-memory
-            # ``lh_avg``/``rh_avg`` arrays, which subgraph 3 consumes
-            # directly.
-            self._progress.emit_state("step1_avg", COHORT_SUB_ID, "running")
-            try:
-                avg_res = run_avg_profiles(
-                    project_dir=self.layout.project_dir,
-                    num_sub=len(subjects),
-                    num_sess=len(sessions),
-                    backend=backend,
-                    accumulator=avg_acc,
-                )
-            except BaseException as e:
+            if group_init:
+                # Subgraph 2 — cohort-average across subjects/sessions.
+                # Returns both on-disk paths (cache) and in-memory
+                # ``lh_avg``/``rh_avg`` arrays, which subgraph 3
+                # consumes directly.
                 self._progress.emit_state(
-                    "step1_avg", COHORT_SUB_ID, "failed",
-                    error=f"{type(e).__name__}: {e}")
-                raise
-            self._progress.emit_state("step1_avg", COHORT_SUB_ID, "done")
+                    "step1_avg", COHORT_SUB_ID, "running")
+                try:
+                    avg_res = run_avg_profiles(
+                        project_dir=self.layout.project_dir,
+                        num_sub=len(subjects),
+                        num_sess=len(sessions),
+                        backend=backend,
+                        accumulator=avg_acc,
+                    )
+                except BaseException as e:
+                    self._progress.emit_state(
+                        "step1_avg", COHORT_SUB_ID, "failed",
+                        error=f"{type(e).__name__}: {e}")
+                    raise
+                self._progress.emit_state(
+                    "step1_avg", COHORT_SUB_ID, "done")
 
-            # Subgraph 3 — initialization prior (μ, ε). Consumes the avg
-            # arrays from memory (device arrays on GPU) — no .npy re-read
-            # between subgraphs 2 and 3.
-            self._progress.emit_state("step1_ini", COHORT_SUB_ID, "running")
-            try:
-                ini_res = run_ini_params(
-                    project_dir=self.layout.project_dir,
-                    lh_labels=lh_labels,
-                    rh_labels=rh_labels,
-                    backend=backend,
-                    precomputed_lh_avg=avg_res.lh_avg,
-                    precomputed_rh_avg=avg_res.rh_avg,
-                    precomputed_lh_avg_dev=avg_res.lh_avg_dev,
-                    precomputed_rh_avg_dev=avg_res.rh_avg_dev,
-                    save_async=True,
-                )
-            except BaseException as e:
+                # Subgraph 3 — initialization prior (μ, ε). Consumes the
+                # avg arrays from memory (device arrays on GPU) — no
+                # .npy re-read between subgraphs 2 and 3.
                 self._progress.emit_state(
-                    "step1_ini", COHORT_SUB_ID, "failed",
-                    error=f"{type(e).__name__}: {e}")
-                raise
-            self._progress.emit_state("step1_ini", COHORT_SUB_ID, "done")
+                    "step1_ini", COHORT_SUB_ID, "running")
+                try:
+                    ini_res = run_ini_params(
+                        project_dir=self.layout.project_dir,
+                        lh_labels=lh_labels,
+                        rh_labels=rh_labels,
+                        backend=backend,
+                        precomputed_lh_avg=avg_res.lh_avg,
+                        precomputed_rh_avg=avg_res.rh_avg,
+                        precomputed_lh_avg_dev=avg_res.lh_avg_dev,
+                        precomputed_rh_avg_dev=avg_res.rh_avg_dev,
+                        save_async=True,
+                    )
+                except BaseException as e:
+                    self._progress.emit_state(
+                        "step1_ini", COHORT_SUB_ID, "failed",
+                        error=f"{type(e).__name__}: {e}")
+                    raise
+                self._progress.emit_state(
+                    "step1_ini", COHORT_SUB_ID, "done")
 
             # Subgraph 4 — spatial radius mask.
             self._progress.emit_state("step1_mask", COHORT_SUB_ID, "running")
@@ -477,12 +493,12 @@ class Pipeline:
         # — same pattern as step0.
         #
         # k2 is guaranteed non-None here: this method is only invoked from
-        # ``run()`` on the Mode B branch, and the parser requires the
-        # step2 block under Mode B.
+        # ``run()`` when the plan runs step 2, and the parser requires
+        # the step2 block of such a config.
         k2 = self.config.step2
         assert k2 is not None, (
-            "step2 block missing from PipelineConfig despite Mode B run "
-            "— parser invariant violated"
+            "step2 block missing from PipelineConfig despite a plan that "
+            "runs step 2 — parser invariant violated"
         )
         k2_kwargs = asdict(k2)
         cfg = Step2Config(
@@ -492,8 +508,8 @@ class Pipeline:
             num_clusters=self.config.num_clusters,
             mode=self.config.variant,  # type: ignore[arg-type]
             beta_scalar=self.config.beta_scalar,
-            n_grad_components=self.config.n_grad_components,
             backend=self.config.backend_step2,
+            **self.config.gradient_kwargs,
             **k2_kwargs,
         )
         with Step2Pipeline(cfg, progress=self._progress) as pipe:
@@ -572,8 +588,8 @@ class Pipeline:
                 beta_scalar=self.config.beta_scalar,
                 pipeline_type=self.config.variant,
                 backend=self.config.backend_step3,
-                n_grad_components=self.config.n_grad_components,
                 out_subid=sub.id,
+                **self.config.gradient_kwargs,
                 **k3_kwargs,
             )
             for sub in subjects
@@ -634,8 +650,8 @@ class Pipeline:
         try:
             # Emit the progress plan FIRST so the frontend has the full
             # ``(step, sub_id)`` roster before any state event arrives.
-            # Mode A skips step2 — ``include_step2`` mirrors the dispatch
-            # below. ``meta`` carries the run-level labels the frontend
+            # The roster and the dispatch below read the same
+            # ``self.plan``. ``meta`` carries the run-level labels the frontend
             # would otherwise have to re-parse pipeline_config.json /
             # bold_inputs.json to learn. The plan emit also TRUNCATES
             # ``logs/progress.jsonl`` (see :meth:`ProgressEmitter.emit_plan`
@@ -650,10 +666,7 @@ class Pipeline:
             current_phase = "emit_plan"
             subject_ids = [s.id for s in self.inputs.subjects]
             self._progress.emit_plan(
-                build_plan_entries(
-                    subject_ids,
-                    include_step2=(not self.config.is_mode_a),
-                ),
+                build_plan_entries(subject_ids, self.plan),
                 meta={
                     "mode": self.config.mode,
                     "variant": self.config.variant,
@@ -673,8 +686,8 @@ class Pipeline:
             timings["stage_bold_lists"] = time.perf_counter() - t
 
             current_phase = "prewarm"
-            # ``backend_step2`` is ``None`` in Mode A, which never runs
-            # step 2.
+            # ``backend_step2`` is ``None`` on a plan without step 2,
+            # ``backend_step0`` on a plan without step 0.
             step2_gpu = self.config.backend_step2 == "gpu"
 
             # Every gpu backend needs CuPy, a visible CUDA device and
@@ -687,7 +700,7 @@ class Pipeline:
 
             # ``psutil`` is a dependency of backend_step2='gpu' (it
             # sizes the packed host BOLD cache); importing it here fails
-            # a missing install before step 0.
+            # a missing install before the first step.
             if step2_gpu:
                 import psutil  # noqa: F401
 
@@ -696,7 +709,7 @@ class Pipeline:
             # cudadevrt from the CUDA toolkit at CUDA_PATH. Check the
             # device's cooperative-launch support and compile the kernel
             # now so a device or toolkit that cannot run it fails before
-            # step 0.
+            # the first step.
             if self.config.backend_step3 == "gpu":
                 from arealmshbm.step3_pipeline.variant import VariantSpec
                 if VariantSpec.from_pipeline_type(
@@ -709,14 +722,15 @@ class Pipeline:
             # backend_step1='gpu' ingests BOLD through nvCOMP only.
             # The call resolves the nvCOMP binding on this thread
             # first, so a missing or unloadable nvidia-nvcomp-cu12
-            # fails before step 0. The profile leaf's RawKernel NVRTC
-            # compiles, the cuBLAS module load and the pinned staging
-            # buffer are then paid on a daemon thread that overlaps
-            # step 0; the GIFTI ingest kernels, CuPy's elementwise
-            # kernels and the avg / ini_params / radius_mask kernels
-            # compile at their first launch. The leaf's prewarm is
-            # lock-guarded and idempotent, so the call step 1 makes
-            # itself later just waits for this one.
+            # fails before the first step. The profile leaf's RawKernel
+            # NVRTC compiles, the cuBLAS module load and the pinned
+            # staging buffer are then paid on a daemon thread that
+            # overlaps step 0 when the plan has one; the GIFTI ingest
+            # kernels, CuPy's elementwise kernels and the avg /
+            # ini_params / radius_mask kernels compile at their first
+            # launch. The leaf's prewarm is lock-guarded and idempotent,
+            # so the call step 1 makes itself later just waits for this
+            # one.
             if self.config.backend_step1 == "gpu":
                 from .step1_runners import (
                     bold_pairs_for_prewarm, prewarm_step1_gpu,
@@ -727,31 +741,35 @@ class Pipeline:
 
             # Step 2's GPU backend compiles one RawModule at first
             # use. Kick that NVRTC compile onto a daemon thread now so it
-            # overlaps step 0 + step 1 instead of landing inside step 2's
-            # first EM iter. Compile plus a 32x32 gemm that pays cuBLAS's
-            # process-wide module load — no pinned buffers, because the
-            # pools get drained right after step 0 and anything allocated
-            # here would be reclaimed before step 2 runs (see the
-            # step2_runners docstring). It starts after the dependency
-            # checks above, so a failed check has no thread to wait for.
+            # overlaps the steps before step 2 instead of landing inside
+            # its first EM iter. Compile plus a 32x32 gemm that pays
+            # cuBLAS's process-wide module load — no pinned buffers,
+            # because the steps before step 2 drain the pools as they
+            # finish and anything allocated here would be reclaimed
+            # before step 2 runs (see the step2_runners docstring). It
+            # starts after the dependency checks above, so a failed
+            # check has no thread to wait for.
             if step2_gpu:
                 from .step2_runners import prewarm_step2_gpu
                 prewarm_step2_gpu(background=True)
 
             # Step 0: gradients per subject, written to disk.
-            current_phase = "step0"
-            t = time.perf_counter()
-            self._run_step0_all_subjects()
-            timings["step0"] = time.perf_counter() - t
+            if self.plan.run_step0:
+                current_phase = "step0"
+                t = time.perf_counter()
+                self._run_step0_all_subjects()
+                timings["step0"] = time.perf_counter() - t
 
-            # Step 1: profiles + ini params + radius mask, driver-owned.
+            # Step 1: profiles + radius mask, and step 2's group init
+            # when the plan has it; driver-owned.
             current_phase = "step1"
             t = time.perf_counter()
             profile_b2nd_paths = self._run_step1_all_subjects()
             timings["step1"] = time.perf_counter() - t
 
-            # Cohort.json: the roster and each subject's profile /
-            # gradient paths, which step2/step3 read from it.
+            # Cohort.json: the roster and each subject's profile path
+            # (and gradient paths after a step 0), which step2/step3
+            # read from it.
             current_phase = "cohort_write"
             t = time.perf_counter()
             cohort_path = self._write_cohort(profile_b2nd_paths)
@@ -761,15 +779,15 @@ class Pipeline:
             # (validated to exist by the min-input check); Mode B trains
             # it via step2, writing the same slot.
             t = time.perf_counter()
-            if self.config.is_mode_a:
+            if self.plan.run_step2:
+                current_phase = "step2"
+                prior_dst = self._run_step2_train_prior()
+                timings["step2"] = time.perf_counter() - t
+            else:
                 current_phase = "prior_check"
                 assert prior_src is not None  # project-local prior_path
                 prior_dst = prior_src
                 timings["prior_check"] = time.perf_counter() - t
-            else:
-                current_phase = "step2"
-                prior_dst = self._run_step2_train_prior()
-                timings["step2"] = time.perf_counter() - t
 
             # Step 3: per-subject parcellation.
             current_phase = "step3"
@@ -801,7 +819,8 @@ class Pipeline:
                 failed_at_step=(None if failure is None else current_phase),
                 error=(None if failure is None else f"{type(failure).__name__}: {failure}"),
                 timings=timings,
-                step0_subjects=[s.id for s in self.inputs.subjects],
+                step0_subjects=([s.id for s in self.inputs.subjects]
+                                if self.plan.run_step0 else []),
                 step1_subjects=[s.id for s in self.inputs.subjects],
                 step3_subjects=[s.id for s in self.inputs.subjects],
                 prior_path=(str(prior_dst) if prior_dst is not None else None),

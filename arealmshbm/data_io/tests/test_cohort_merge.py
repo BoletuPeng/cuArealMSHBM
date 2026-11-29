@@ -135,6 +135,31 @@ def test_n_grad_components_change_is_a_roster_mismatch(tmp_path):
     # what was passed; the assert above pins that contract.
 
 
+def test_cohort_without_gradients_round_trips_and_is_its_own_roster(tmp_path):
+    """A run with no step 0 writes ``n_grad_components = null``. It
+    reads back as ``None``, and its run_id differs from the same roster
+    with gradients, so that run's gradient paths do not carry over."""
+    subjects, sessions = ["1"], ["1", "2"]
+    with_grad = compute_run_id(subjects, sessions, 100)
+    without = compute_run_id(subjects, sessions, None)
+    assert with_grad != without
+
+    write_cohort_partial(
+        tmp_path, n_grad_components=100, run_id=with_grad,
+        subjects=[_sub(1, profile_b2nd="p.b2nd",
+                       gradient_lh="gradients/sub1/lh_emb_100.npy")])
+    write_cohort_partial(
+        tmp_path, n_grad_components=None, run_id=without,
+        subjects=[_sub(1, profile_b2nd="p.b2nd")])
+
+    raw = json.loads(cohort_json_path(tmp_path).read_text(encoding="utf-8"))
+    assert raw["n_grad_components"] is None
+    m = read_cohort(tmp_path)
+    assert m.n_grad_components is None
+    assert m.subject_by_id("1").gradient_lh is None
+    assert m.subject_by_id("1").profile_b2nd == "p.b2nd"
+
+
 # ─────────────────────────────────────────────────────────────────────
 # Corrupt cohort.json
 # ─────────────────────────────────────────────────────────────────────

@@ -25,7 +25,7 @@ Schema v1
       "created_by": "arealmshbm.step1_pipeline",
       "created_at": "<ISO 8601 UTC>",
       "run_id": "<sha256 of (sorted subjects, sorted sessions, n_grad)>",
-      "n_grad_components": 100,
+      "n_grad_components": 100 | null,
       "subjects": [
         {
           "id": "1",
@@ -37,6 +37,9 @@ Schema v1
         ...
       ]
     }
+
+``n_grad_components`` is ``null``, and every ``gradient_*`` with it, in
+the cohort of a run that has no step 0 (cMSHBM / dMSHBM).
 
 Path conventions
 ----------------
@@ -111,7 +114,7 @@ class CohortManifest:
     yields the same run_id.
     """
     subjects: List[CohortSubject]
-    n_grad_components: int
+    n_grad_components: Optional[int]
     run_id: str
     schema_version: int = SCHEMA_VERSION
     created_by: str = DEFAULT_CREATED_BY
@@ -157,6 +160,10 @@ def _utc_now_iso() -> str:
     return _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat()
 
 
+def _opt_int(v: Any) -> Optional[int]:
+    return None if v is None else int(v)
+
+
 def cohort_json_path(project_dir: str | Path) -> Path:
     """Canonical ``cohort.json`` location."""
     return Path(project_dir) / COHORT_JSON_NAME
@@ -165,7 +172,7 @@ def cohort_json_path(project_dir: str | Path) -> Path:
 def compute_run_id(
     subjects: Sequence[str | int],
     sessions: Sequence[str | int],
-    n_grad_components: int,
+    n_grad_components: Optional[int],
 ) -> str:
     """SHA-256 of the canonical cohort definition.
 
@@ -179,12 +186,13 @@ def compute_run_id(
     means step2/step3 need a different gradient matrix per subject, so
     a re-run with a new component count must invalidate the prior
     cohort's merged artifacts. Treat it as part of cohort identity,
-    not metadata.
+    not metadata. ``None`` (a cohort without gradients) hashes as its
+    own value.
     """
     payload = {
         "subjects": sorted(str(s) for s in subjects),
         "sessions": sorted(str(s) for s in sessions),
-        "n_grad_components": int(n_grad_components),
+        "n_grad_components": _opt_int(n_grad_components),
     }
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
@@ -291,7 +299,7 @@ def write_cohort_partial(
     project_dir: str | Path,
     *,
     subjects: Sequence[CohortSubject],
-    n_grad_components: int,
+    n_grad_components: Optional[int],
     run_id: str,
 ) -> CohortManifest:
     """Merge a partial cohort manifest into the existing one (if any).
@@ -366,7 +374,7 @@ def write_cohort_partial(
 
     merged = CohortManifest(
         subjects=merged_subjects,
-        n_grad_components=int(n_grad_components),
+        n_grad_components=_opt_int(n_grad_components),
         run_id=run_id,
     )
     write_cohort(project_dir, merged)
@@ -382,7 +390,7 @@ def _to_dict(m: CohortManifest) -> Dict[str, Any]:
         "created_by": m.created_by,
         "created_at": m.created_at,
         "run_id": m.run_id,
-        "n_grad_components": int(m.n_grad_components),
+        "n_grad_components": _opt_int(m.n_grad_components),
         "subjects": [asdict(s) for s in m.subjects],
     }
 
@@ -414,7 +422,7 @@ def _from_dict(data: Dict[str, Any], *, source: str) -> CohortManifest:
             created_by=str(data.get("created_by", DEFAULT_CREATED_BY)),
             created_at=str(data.get("created_at", _utc_now_iso())),
             run_id=str(data["run_id"]),
-            n_grad_components=int(data["n_grad_components"]),
+            n_grad_components=_opt_int(data["n_grad_components"]),
             subjects=subjects,
         )
     except (KeyError, ValueError, TypeError) as e:

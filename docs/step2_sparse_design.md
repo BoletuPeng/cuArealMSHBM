@@ -613,8 +613,8 @@ build rather than materialising the matrix this module returns.
 * Driver: `arealmshbm/pipeline/step2_runners.py::prewarm_step2_gpu(background=True)`
   (module-global daemon thread + lock, swallow-all, idempotent) runs
   `warmup_step2_gpu()` (no pinned buffers: those are allocated at
-  Session-ctor time — the driver drains the pools after step 0); called from
-  `driver.run()` right before step 0 when Mode B and
+  Session-ctor time — the driver drains the pools after a GPU step 0 and a
+  GPU step 1); called from `driver.run()` before the first step when Mode B and
   `backend_step2 == 'gpu'`. The two static limits,
   `num_clusters <= 32*INIT_MAXJ` = 512 and
   `n_grad_components <= (49152 - 2064)/4` = 11772 — `connect_u`'s dynamic

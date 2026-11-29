@@ -43,7 +43,7 @@ def _call(project: Path, **over):
 def test_gpu_prewarm_fails_fast_without_nvcomp(monkeypatch):
     """A missing ``nvidia-nvcomp-cu12`` must be raised from the prewarm
     itself, for both the inline and the background form -- not swallowed
-    as a best-effort warm-up failure and rediscovered after step 0."""
+    as a best-effort warm-up failure and rediscovered at step 1's ingest."""
     import sys
     from arealmshbm.data_io import _nvcomp_batched as nb
 

@@ -16,26 +16,54 @@ call graph.
 | Aspect | Mode A — HCP prior | Mode B — self-trained prior |
 |---|---|---|
 | Group prior source | Pre-trained on 40 HCP subjects (CBIG's `Kong2022_ArealMSHBM/lib/group_priors/`), staged by the project creator | Estimated on your own dataset |
-| Steps run | step 0 + step 1 + step 3 | step 0 + step 1 + step 2 + step 3 |
+| Steps run | step 1 + step 3, and step 0 for gMSHBM | step 1 + step 2 + step 3, and step 0 for gMSHBM |
 | Step 2 (group EM) | skipped | required (heavy coupled EM; 40 subjects: ~16 s `gpu` / ~49 min `cpu`) |
 | Subject coupling | none — each subject independent | all subjects coupled in step 2 |
 | Parallelization | trivial per-subject parallel | step 2 is one global EM; only step 3 is per-subject |
-| Wall time per subject | ~6 s `gpu` / ~61 s `cpu` (measured, see [README § Benchmarks](../README.md#benchmarks)) | step 2 once + steps 0, 1, 3 per subject (40 subjects end to end: ~1.2 min `gpu`) |
+| Wall time per subject (gMSHBM) | ~6 s `gpu` / ~61 s `cpu` (measured, see [README § Benchmarks](../README.md#benchmarks)) | step 2 once + steps 0, 1, 3 per subject (40 subjects end to end: ~1.2 min `gpu`) |
 | Use case | routine personalization, deployment | new dataset where HCP normative doesn't generalize |
 | `pipeline_config.json:mode` | `modeA_single` (K=1) / `modeA_batch` (K≥1) | `modeB_train_prior` (K≥2) |
 
 ## What runs in each mode
+
+The driver runs the steps whose output something downstream reads
+([`arealmshbm/pipeline/plan.py`](../arealmshbm/pipeline/plan.py)). The
+plan is a function of `mode` and `variant` alone, never of what is on
+disk, and the config carries the keys of the planned steps only:
+
+| | step 0 (gradients) | step 1 profiles + mask | step 1 avg + `group.mat` | step 2 | step 3 |
+|---|---|---|---|---|---|
+| Mode A × gMSHBM | ✅ | ✅ | — | — | ✅ |
+| Mode A × cMSHBM / dMSHBM | — | ✅ | — | — | ✅ |
+| Mode B × gMSHBM | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Mode B × dMSHBM | — | ✅ | ✅ | ✅ | ✅ |
+
+Only gMSHBM's step 2 and step 3 read the step-0 gradients, and only
+step 2 reads `group.mat`. A cMSHBM / dMSHBM config that carries
+`step0`, `backend_step0` or `n_grad_components` is rejected, as a
+Mode A config that carries `step2` or `backend_step2` is. The config
+parser, the driver, the progress plan and the `cohort.json` writer all
+read that one plan.
+
+A run overwrites what its plan writes and deletes nothing, so a
+project that ran under another mode or variant earlier keeps that
+run's files. A Mode A run leaves an earlier Mode B run's
+`group/group.mat` and averaged profile in place, at fixed paths that
+`cohort.json` does not record: no driver run reads them, a direct
+`Step2Pipeline` call on such a project does.
 
 ### Mode A — "personalize this subject against the HCP atlas"
 
 ```
 input: BOLD time series for one subject, N sessions
         ↓
-[step 0]  arealmshbm.step0_pipeline
+[step 0]  arealmshbm.step0_pipeline                                (gMSHBM only)
           → diffusion embedding (gradients/sub<S>/{lh,rh}_emb_100_distance_matrix.npy)
         ↓
 [step 1]  arealmshbm.pipeline.step1_runners.run_generate_profiles  (per subject, all sessions)
           → RSFC profile (correlation with fsaverage3 seeds, packed (sessions, vertices, ⌈D/8⌉) .b2nd per subject)
+          arealmshbm.pipeline.step1_runners.run_radius_mask
+          → spatial mask (spatial_mask/spatial_mask.mat)
         ↓
 [prior]   group prior must already sit at
           project_dir/priors/gMSHBM/beta<X>/Params_Final.mat
@@ -54,9 +82,11 @@ independently in Mode A.
 ```
 inputs: BOLD time series for K subjects (K=40 in our fork), N sessions each
         ↓
-[step 0]  arealmshbm.step0_pipeline × K subjects
+[step 0]  arealmshbm.step0_pipeline × K subjects                  (gMSHBM only)
         ↓
 [step 1]  arealmshbm.pipeline.step1_runners.run_generate_profiles (K subjects × N sessions)
+          + run_avg_profiles → run_ini_params (group/group.mat, step 2's init)
+          + run_radius_mask (spatial_mask/spatial_mask.mat)
         ↓
 [step 2]  arealmshbm.step2_pipeline
           → run a coupled EM across ALL K subjects to estimate
@@ -67,7 +97,7 @@ inputs: BOLD time series for K subjects (K=40 in our fork), N sessions each
           → same as Mode A's step 3, but using the freshly-estimated prior
 ```
 
-The driver orchestrates all four steps; step 2 is the heavy coupled
+The driver orchestrates the steps; step 2 is the heavy coupled
 EM. cMSHBM is not wired for step 2 (raises `NotImplementedError`);
 gMSHBM and dMSHBM both ship.
 

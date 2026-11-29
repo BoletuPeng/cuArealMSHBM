@@ -34,17 +34,21 @@ Limitations
   ``ast.Attribute`` calls.
 - Splatted kwargs (``**dataclasses.asdict(k0)``) appear as
   ``ast.keyword(arg=None, ...)`` and are intentionally skipped — the
-  threading + field-match tests cover them.
+  threading + field-match tests cover them. The one splat they do not
+  cover, ``**self.config.gradient_kwargs``, is checked by value in
+  ``test_gradient_kwargs_valid``.
 """
 from __future__ import annotations
 
 import ast
 import inspect
+from pathlib import Path
 from typing import Iterable
 
 from arealmshbm.pipeline import driver as driver_module
 from arealmshbm.pipeline import _step0_stage_pipeline as step0_stage_module
 from arealmshbm.pipeline import step1_runners
+from arealmshbm.pipeline.config import read_pipeline_config
 from arealmshbm.step0_pipeline.config import Step0Config
 from arealmshbm.step2_pipeline.config import Step2Config
 from arealmshbm.step3_pipeline.config import Step3Config
@@ -114,6 +118,22 @@ def test_driver_step3config_kwargs_valid() -> None:
         f"Step3Config(...) called with kwargs not in its dataclass: "
         f"{invalid}. Either fix the kwarg name or add a Step3Config field."
     )
+
+
+def test_gradient_kwargs_valid() -> None:
+    """``PipelineConfig.gradient_kwargs`` is splatted into Step2Config
+    and Step3Config, so the walk above does not see its key."""
+    sample = (Path(__file__).resolve().parents[3] / "projects"
+              / "sample_modeB" / "pipeline_config.json")
+    kwargs = set(read_pipeline_config(sample).gradient_kwargs)
+    assert kwargs, "a gMSHBM config carries the gradient component count"
+    for step_config in (Step2Config, Step3Config):
+        invalid = kwargs - set(step_config.__dataclass_fields__.keys())
+        assert not invalid, (
+            f"gradient_kwargs carries kwargs not in "
+            f"{step_config.__name__}: {invalid}. Either fix the key or "
+            f"add a {step_config.__name__} field."
+        )
 
 
 # ─────────────────────────────────────────────────────────────────────

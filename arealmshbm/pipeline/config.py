@@ -12,19 +12,23 @@ backends). Per-step internal knobs live under nested objects
 ``step0`` / ``step1`` / ``step2`` / ``step3`` — each is a small frozen
 dataclass mirroring the ``lib/hyperparameters/step{N}.json`` shape.
 
-Mode-driven block requirement
------------------------------
-Each mode requires a specific subset of step blocks (matching
-``lib/hyperparameters/modes.json``'s ``includes`` field):
+Plan-driven key requirement
+---------------------------
+A config carries the keys of the steps its run executes
+(:func:`.plan.make_run_plan`, mirrored per variant in
+``lib/hyperparameters/modes.json``'s ``steps_executed``) and no others:
 
-  * ``modeA_single`` / ``modeA_batch`` — step0 + step1 + step3
-  * ``modeB_train_prior``              — step0 + step1 + step2 + step3
+  * steps 1 and 3 — ``step1`` / ``step3`` blocks and their backends,
+    in every config.
+  * step 0 — the ``step0`` block, ``backend_step0`` and
+    ``n_grad_components``: gMSHBM only.
+  * step 2 — the ``step2`` block and ``backend_step2``: Mode B only.
 
-Including a block the mode doesn't run (a ``step2`` block in a Mode A
-config) raises an error that says to remove it. Omitting a required
-block raises with a "missing required block" message that names both
-the block and the mode. ``backend_step2`` follows the ``step2`` block:
-required in Mode B, rejected in Mode A.
+A key of a step the run does not execute (a ``step2`` block in a Mode A
+config, ``backend_step0`` in a dMSHBM one) raises, naming the mode or
+variant that excludes it. Omitting a required block raises with a
+"missing required block" message that names the block, the mode and the
+variant.
 
 Mode A reads the group prior from ``<project>/priors/<variant>/
 beta<beta_scalar>/Params_Final.mat`` (dMSHBM:
@@ -48,8 +52,7 @@ The parser enforces four safety invariants:
 
   2. **Unknown-key rejection** — a typo like ``"watershed_farc"`` raises
      instead of being silently dropped. Applied at both the top level
-     (mode-aware: Mode A configs can't include a step2 block or
-     ``backend_step2``) and inside every step block.
+     (plan-aware, see above) and inside every step block.
 
   3. **Strict bool/int/float type guards** — JSON ``true`` does NOT
      coerce to ``1`` in a numeric field; a stringified ``"false"``
@@ -72,6 +75,8 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Literal, Optional
+
+from .plan import RunPlan, make_run_plan
 
 
 PipelineMode = Literal["modeA_single", "modeA_batch", "modeB_train_prior"]
@@ -170,10 +175,12 @@ class Step3Knobs:
 # ─────────────────────────────────────────────────────────────────────
 # Top-level PipelineConfig
 #
-# Every field is required — no Knobs default_factory. ``step2`` and
-# ``backend_step2`` are Optional only because Mode A doesn't run step2:
-# Mode A configs MUST NOT include either, and the parser sets both to
-# ``None``. Mode B configs MUST include both.
+# Every field is required — no Knobs default_factory. The fields of a
+# step the run's plan leaves out are ``None``: the config MUST NOT
+# carry their keys, and MUST carry them when the plan runs the step.
+#   step 0 (gMSHBM only) — ``step0``, ``backend_step0``,
+#                          ``n_grad_components``
+#   step 2 (Mode B only) — ``step2``, ``backend_step2``
 # ─────────────────────────────────────────────────────────────────────
 @dataclass(frozen=True)
 class PipelineConfig:
@@ -183,22 +190,29 @@ class PipelineConfig:
     beta_scalar: int
     w: int
     c: int
-    n_grad_components: int
-    backend_step0: str
+    n_grad_components: Optional[int]
+    backend_step0: Optional[str]
     backend_step1: str
     backend_step2: Optional[str]
     backend_step3: str
-    # Per-step internal knob bundles. Required by mode:
-    #   Mode A — step0 + step1 + step3 (step2 is None)
-    #   Mode B — step0 + step1 + step2 + step3 (all non-None)
-    step0: Step0Knobs
+    step0: Optional[Step0Knobs]
     step1: Step1Knobs
     step2: Optional[Step2Knobs]
     step3: Step3Knobs
 
     @property
-    def is_mode_a(self) -> bool:
-        return self.mode in ("modeA_single", "modeA_batch")
+    def plan(self) -> RunPlan:
+        """The steps this config's run executes."""
+        return make_run_plan(self.mode, self.variant)
+
+    @property
+    def gradient_kwargs(self) -> Dict[str, int]:
+        """``n_grad_components`` as the keyword argument ``Step2Config``
+        and ``Step3Config`` take. Empty for a config without step 0:
+        that run has no gradient and its step configs read none."""
+        if self.n_grad_components is None:
+            return {}
+        return {"n_grad_components": self.n_grad_components}
 
 
 # Frozen key-sets for unknown-key rejection. Per-block sets are built
@@ -209,25 +223,15 @@ _STEP1_KEYS = frozenset(Step1Knobs.__dataclass_fields__.keys())
 _STEP2_KEYS = frozenset(Step2Knobs.__dataclass_fields__.keys())
 _STEP3_KEYS = frozenset(Step3Knobs.__dataclass_fields__.keys())
 
-# Campaign-spanning top-level keys, present in every mode. step{N}
-# block names are added per mode via _MODE_REQUIRED_BLOCKS, and
-# ``backend_step2`` alongside the ``step2`` block.
+# Top-level keys of every config, and the ones that follow an optional
+# step: allowed and required when the plan runs it, rejected otherwise.
 _TOP_LEVEL_BASE_KEYS = frozenset({
     "schema_version", "mode", "variant", "num_clusters", "beta_scalar",
-    "w", "c", "n_grad_components",
-    "backend_step0", "backend_step1", "backend_step3",
+    "w", "c",
+    "backend_step1", "backend_step3", "step1", "step3",
 })
-
-# Mode → required step blocks. Mirrors lib/hyperparameters/modes.json's
-# per-mode ``includes`` field (minus ``project_basics`` which is the
-# top-level itself). Including a block the mode doesn't run (step2 in
-# Mode A) raises an error that says to remove it; omitting a required
-# block raises a "missing required block" error that names the mode.
-_MODE_REQUIRED_BLOCKS: Dict[str, frozenset] = {
-    "modeA_single":      frozenset({"step0", "step1", "step3"}),
-    "modeA_batch":       frozenset({"step0", "step1", "step3"}),
-    "modeB_train_prior": frozenset({"step0", "step1", "step2", "step3"}),
-}
+_STEP0_TOP_LEVEL_KEYS = ("backend_step0", "n_grad_components", "step0")
+_STEP2_TOP_LEVEL_KEYS = ("backend_step2", "step2")
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -368,7 +372,7 @@ def _check_unknown_keys(
 # Per-step parsers
 #
 # Each parser expects a fully-populated dict (every field present) and
-# raises on missing or extraneous keys. The mode-level presence check
+# raises on missing or extraneous keys. The plan-level presence check
 # (which blocks are required) happens in ``read_pipeline_config`` before
 # these are called — by the time a parser runs, the block has been
 # proven required-and-present.
@@ -562,8 +566,8 @@ def _validate_step3(k: Step3Knobs) -> None:
 def read_pipeline_config(path: Path | str) -> PipelineConfig:
     """Parse + validate ``pipeline_config.json`` (schema v2).
 
-    Every algorithm-relevant knob is required. Every step block required
-    by the mode is required; including an unused block raises. There is
+    Every algorithm-relevant knob is required. Every step block of a
+    step the run executes is required; including another raises. There is
     NO default-fallback path — the project creator must produce a
     complete config or this function raises with a message that names
     the missing field exactly.
@@ -586,21 +590,28 @@ def read_pipeline_config(path: Path | str) -> PipelineConfig:
             f"pipeline_config.json: schema_version must be '2' (got {sv!r})"
         )
 
-    # Mode must be resolved first because it decides which step blocks
-    # are part of the allowed top-level key set.
+    # Mode and variant are resolved first: together they decide the
+    # run's plan, and the plan decides the allowed top-level key set.
     mode = _enum(raw, "mode", _VALID_MODES)
-    required_blocks = _MODE_REQUIRED_BLOCKS[mode]
-    runs_step2 = "step2" in required_blocks
-    allowed_top_level = _TOP_LEVEL_BASE_KEYS | required_blocks
-    if runs_step2:
-        allowed_top_level |= {"backend_step2"}
-    # Targeted hint for the most likely Mode-A confusion: a user with a
-    # Mode B config they're adapting to Mode A may forget to drop the
-    # step2 keys. The generic unknown-key error names them but doesn't
-    # explain *why* they're unknown — this targeted check beats the user
-    # to the punch with a Mode-A-specific message.
-    step2_keys = [k for k in ("backend_step2", "step2") if k in raw]
-    if not runs_step2 and step2_keys:
+    variant = _enum(raw, "variant", _VALID_VARIANTS)
+    if variant == "cMSHBM" and mode == "modeB_train_prior":
+        raise NotImplementedError(
+            "pipeline_config.json: cMSHBM is not wired for step2 (Mode B). "
+            "Use gMSHBM or dMSHBM for Mode B."
+        )
+    plan = make_run_plan(mode, variant)
+    # Targeted hints for a config adapted from another mode or variant
+    # with a skipped step's keys left in. The generic unknown-key error
+    # would name them without saying *why* they are unknown.
+    step0_keys = [k for k in _STEP0_TOP_LEVEL_KEYS if k in raw]
+    if not plan.run_step0 and step0_keys:
+        raise ValueError(
+            f"pipeline_config.json: variant={variant!r} does not run "
+            f"step0; remove {step0_keys}. (Only gMSHBM reads the step-0 "
+            f"gradient.)"
+        )
+    step2_keys = [k for k in _STEP2_TOP_LEVEL_KEYS if k in raw]
+    if not plan.run_step2 and step2_keys:
         raise ValueError(
             f"pipeline_config.json: mode={mode!r} does not run step2; "
             f"remove {step2_keys}. (Mode A reads a pre-staged group "
@@ -611,39 +622,41 @@ def read_pipeline_config(path: Path | str) -> PipelineConfig:
             f"projects/sample_modeA_batch/pipeline_config.json for "
             f"Mode A templates.)"
         )
+    allowed_top_level = _TOP_LEVEL_BASE_KEYS
+    if plan.run_step0:
+        allowed_top_level |= frozenset(_STEP0_TOP_LEVEL_KEYS)
+    if plan.run_step2:
+        allowed_top_level |= frozenset(_STEP2_TOP_LEVEL_KEYS)
     # Unknown top-level keys (typos like ``step_0``, stale fields from
     # an older campaign config). Reject — the project creator is
     # responsible for a complete and shape-correct config.
     _check_unknown_keys(raw, allowed_top_level, "top level")
-    # Missing required step blocks for this mode.
-    missing_blocks = [b for b in sorted(required_blocks) if b not in raw]
+    # Missing step blocks of the steps this run executes.
+    missing_blocks = [b for b in sorted(plan.step_blocks) if b not in raw]
     if missing_blocks:
         raise ValueError(
-            f"pipeline_config.json: mode={mode!r} requires step block(s) "
+            f"pipeline_config.json: mode={mode!r} with variant={variant!r} "
+            f"requires step block(s) "
             f"{missing_blocks} which are missing. Add a complete "
             f"{missing_blocks[0]} object (see lib/hyperparameters/"
             f"{missing_blocks[0]}.json for fields)."
         )
 
-    variant = _enum(raw, "variant", _VALID_VARIANTS)
     num_clusters = _enum(raw, "num_clusters", _VALID_NUM_CLUSTERS)
     beta_scalar = _need(raw, "beta_scalar", int, positive=True)
     w = _need(raw, "w", int, positive=True)
     c = _need(raw, "c", int)
-    n_grad_components = _need(raw, "n_grad_components", int, positive=True)
     if c < 0:
         raise ValueError(f"pipeline_config.json: c must be >= 0 (got {c})")
-    backend_step0 = _enum(raw, "backend_step0", _VALID_BACKENDS)
+    n_grad_components = (
+        _need(raw, "n_grad_components", int, positive=True)
+        if plan.run_step0 else None)
+    backend_step0 = (_enum(raw, "backend_step0", _VALID_BACKENDS)
+                     if plan.run_step0 else None)
     backend_step1 = _enum(raw, "backend_step1", _VALID_BACKENDS)
     backend_step2 = (_enum(raw, "backend_step2", _VALID_BACKENDS)
-                     if runs_step2 else None)
+                     if plan.run_step2 else None)
     backend_step3 = _enum(raw, "backend_step3", _VALID_BACKENDS)
-
-    if variant == "cMSHBM" and mode == "modeB_train_prior":
-        raise NotImplementedError(
-            "pipeline_config.json: cMSHBM is not wired for step2 (Mode B). "
-            "Use gMSHBM or dMSHBM for Mode B."
-        )
 
     if backend_step2 == "gpu":
         # Two static kernel limits, failed here rather than after step 0/1.
@@ -661,9 +674,9 @@ def read_pipeline_config(path: Path | str) -> PipelineConfig:
                 f"supports num_clusters <= {_SPARSE_MAX_CLUSTERS}; got "
                 f"{num_clusters}. Use backend_step2='cpu'."
             )
-        # dMSHBM never launches ``connect_u``, so the shared-memory cap
-        # only binds the spatial variant.
-        if variant == "gMSHBM" and n_grad_components > _SPARSE_MAX_D_GRAD:
+        # ``connect_u`` only launches on a run that has gradients.
+        if (n_grad_components is not None
+                and n_grad_components > _SPARSE_MAX_D_GRAD):
             raise ValueError(
                 f"pipeline_config.json: backend_step2='gpu' "
                 f"supports n_grad_components <= {_SPARSE_MAX_D_GRAD} "
@@ -672,14 +685,14 @@ def read_pipeline_config(path: Path | str) -> PipelineConfig:
                 f"backend_step2='cpu'."
             )
 
-    # Step blocks: parse only those the mode requires. step2 is the
-    # only one Mode A omits — that branch sets step2_knobs to None on
-    # the PipelineConfig.
-    step0 = _parse_step0(raw["step0"])
+    # Step blocks: parse those of the steps the plan runs; the others
+    # are ``None`` on the PipelineConfig.
+    step0 = _parse_step0(raw["step0"]) if plan.run_step0 else None
     step1 = _parse_step1(raw["step1"])
-    step2 = _parse_step2(raw["step2"]) if runs_step2 else None
+    step2 = _parse_step2(raw["step2"]) if plan.run_step2 else None
     step3 = _parse_step3(raw["step3"])
-    _validate_step0(step0)
+    if step0 is not None:
+        _validate_step0(step0)
     _validate_step1(step1)
     if step2 is not None:
         _validate_step2(step2)

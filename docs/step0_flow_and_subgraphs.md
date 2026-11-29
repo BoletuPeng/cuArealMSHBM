@@ -4,6 +4,11 @@ Structural reference for the production Python step-0 super-call.
 Maps each call site of CBIG `Kong2022_ArealMSHBM` step 0 to the
 Python module that owns it.
 
+The unified driver runs step 0 for gMSHBM only: its step 2 and step 3
+are the only readers of the gradients, so a cMSHBM / dMSHBM run has no
+step 0 ([`pipeline_modes.md`](pipeline_modes.md) § What runs in each
+mode).
+
 For the migration conventions drawn from this design (validate /
 profile pattern, leaf module shape, backend dispatch), see
 [`strategy.md`](strategy.md).

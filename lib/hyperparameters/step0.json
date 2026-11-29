@@ -1,7 +1,7 @@
 {
   "section": "step0",
   "schema_version": "1",
-  "description": "Step 0 - RSFC gradient + diffusion embedding. Variant-invariant, mode-invariant. Backend selector + all step0 internal knobs.",
+  "description": "Step 0 - RSFC gradient + diffusion embedding. gMSHBM only (the one variant whose step 2 / step 3 read the gradient), mode-invariant. Backend selector, gradient component count + all step0 internal knobs. A cMSHBM / dMSHBM run has no step 0 and its config carries none of these keys.",
   "source_note": "`source` fields name the file owning the field's authoritative default. Line numbers are intentionally omitted — they drift on every reformat and the file/symbol name is the stable contract.",
   "range_policy": "advisory — `min`/`max` fields are UI hints documenting the values authors have validated; the parser/validator enforces only positivity (numeric fields), finiteness (float fields: NaN and Infinity are refused) and enum membership (enum fields). Out-of-range values that are positive and finite are accepted at parse time.",
   "entries": [
@@ -14,7 +14,19 @@
       ],
       "default": "cpu",
       "source": "arealmshbm/pipeline/config.py (PipelineConfig.backend_step0)",
-      "description": "step0 backend (cpu=numba; gpu=CuPy eigsh + RawKernel)."
+      "description": "step0 backend (cpu=numba; gpu=CuPy eigsh + RawKernel).",
+      "notes": "gMSHBM only: the key follows the step0 block, so a cMSHBM / dMSHBM config that carries it is rejected."
+    },
+    {
+      "key": "n_grad_components",
+      "type": "integer",
+      "min": 50,
+      "max": 200,
+      "unit": "components",
+      "default": 100,
+      "source": "arealmshbm/pipeline/config.py (PipelineConfig.n_grad_components)",
+      "description": "Number of diffusion-embedding components kept after step0. Consumed by step3 and, in Mode B, by step2's gradient prior.",
+      "notes": "gMSHBM only: the key follows the step0 block, so a cMSHBM / dMSHBM config that carries it is rejected. Bound to Step0Config.num_components AND Step3Config.n_grad_components AND Step2Config.n_grad_components."
     },
     {
       "key": "step0.sub_FC",

@@ -12,9 +12,10 @@ are rejected. There is no default-fallback path.
 
 Covered:
   - schema_version must be '2'
-  - Mode-aware block presence (Mode A: step0/1/3 required, step2 and
-    backend_step2 forbidden; Mode B: all four blocks and backend_step2
-    required)
+  - Plan-aware key presence (step 2's keys — ``step2``,
+    ``backend_step2`` — required in Mode B and forbidden in Mode A;
+    step 0's — ``step0``, ``backend_step0``, ``n_grad_components`` —
+    required for gMSHBM and forbidden for cMSHBM / dMSHBM)
   - Missing required top-level fields → raises with field name
   - Missing required step block → raises with mode + block name
   - Missing required field within a step block → raises with block.key
@@ -157,6 +158,17 @@ def _full_v2_modeA_single() -> dict:
     }
 
 
+_STEP0_KEYS = ("backend_step0", "n_grad_components", "step0")
+
+
+def _as_variant_without_step0(body: dict, variant: str) -> dict:
+    """``body`` (a gMSHBM config) as a cMSHBM / dMSHBM one: the variant
+    swapped and step 0's keys dropped, since such a run has no step 0."""
+    out = {k: v for k, v in body.items() if k not in _STEP0_KEYS}
+    out["variant"] = variant
+    return out
+
+
 def _write_config(tmp_path: Path, body: dict) -> Path:
     p = tmp_path / "pipeline_config.json"
     p.write_text(json.dumps(body), encoding="utf-8")
@@ -256,7 +268,54 @@ def test_missing_step0_block_rejected(tmp_path: Path) -> None:
     body = _full_v2_modeB()
     del body["step0"]
     p = _write_config(tmp_path, body)
-    with pytest.raises(ValueError, match=r"step0"):
+    with pytest.raises(ValueError,
+                       match=r"variant='gMSHBM'.*requires step block.*step0"):
+        read_pipeline_config(p)
+
+
+@pytest.mark.parametrize("key", ["backend_step0", "n_grad_components"])
+def test_gmshbm_missing_step0_top_level_key_rejected(
+        tmp_path: Path, key: str) -> None:
+    body = _full_v2_modeB()
+    del body[key]
+    p = _write_config(tmp_path, body)
+    with pytest.raises(ValueError, match=rf"missing required key '{key}'"):
+        read_pipeline_config(p)
+
+
+@pytest.mark.parametrize("make_body,variant", [
+    (_full_v2_modeA_single, "cMSHBM"),
+    (_full_v2_modeA_single, "dMSHBM"),
+    (_full_v2_modeB, "dMSHBM"),
+])
+def test_variant_without_gradient_parses_without_step0_keys(
+        tmp_path: Path, make_body, variant: str) -> None:
+    """cMSHBM / dMSHBM run no step 0, so their config carries none of
+    its keys and the parsed fields are ``None``."""
+    body = _as_variant_without_step0(make_body(), variant)
+    cfg = read_pipeline_config(_write_config(tmp_path, body))
+    assert cfg.variant == variant
+    assert cfg.step0 is None
+    assert cfg.backend_step0 is None
+    assert cfg.n_grad_components is None
+    assert cfg.gradient_kwargs == {}
+    assert not cfg.plan.run_step0
+
+
+@pytest.mark.parametrize("variant", ["cMSHBM", "dMSHBM"])
+@pytest.mark.parametrize("key", _STEP0_KEYS)
+def test_variant_without_gradient_rejects_step0_keys(
+        tmp_path: Path, variant: str, key: str) -> None:
+    """A step-0 key left in a cMSHBM / dMSHBM config raises with a hint
+    that names the variant and the key, not the generic unknown-key
+    error."""
+    gmshbm = _full_v2_modeA_single()
+    body = _as_variant_without_step0(gmshbm, variant)
+    body[key] = gmshbm[key]
+    p = _write_config(tmp_path, body)
+    with pytest.raises(
+            ValueError,
+            match=rf"variant='{variant}' does not run step0.*{key}"):
         read_pipeline_config(p)
 
 
@@ -307,8 +366,8 @@ def test_num_clusters_enum_rejects_non_atlas(tmp_path: Path) -> None:
 # ─────────────────────────────────────────────────────────────────────
 def test_step3_connect_th_null_survives(tmp_path: Path) -> None:
     """Mode B + dMSHBM is the canonical null case."""
-    body = _full_v2_modeB()
-    body["variant"] = "dMSHBM"  # dMSHBM doesn't use connect_th
+    # dMSHBM doesn't use connect_th
+    body = _as_variant_without_step0(_full_v2_modeB(), "dMSHBM")
     body["step3"]["connect_th"] = None
     cfg = read_pipeline_config(_write_config(tmp_path, body))
     assert cfg.step3.connect_th is None
@@ -478,8 +537,7 @@ def test_cmshbm_modeb_rejected(tmp_path: Path) -> None:
 def test_cmshbm_gpu_accepted(tmp_path: Path) -> None:
     """cMSHBM's remove_isolated pre-predicate runs on device inside the
     gpu backend, so the pair parses (Mode A)."""
-    body = _full_v2_modeA_single()
-    body["variant"] = "cMSHBM"
+    body = _as_variant_without_step0(_full_v2_modeA_single(), "cMSHBM")
     body["backend_step3"] = "gpu"
     p = _write_config(tmp_path, body)
     cfg = read_pipeline_config(p)
@@ -812,10 +870,11 @@ def test_n_grad_components_over_the_sparse_limit_rejected(
     body["n_grad_components"] = _SPARSE_MAX_D_GRAD + 1
     body["backend_step2"] = "cpu"
     assert read_pipeline_config(_write_config(tmp_path, body)) is not None
-    # ``connect_u`` is gMSHBM-only, so the limit is scoped to the variant.
+    # dMSHBM never launches ``connect_u`` and has no component count.
+    body = _as_variant_without_step0(body, "dMSHBM")
     body["backend_step2"] = "gpu"
-    body["variant"] = "dMSHBM"
-    assert read_pipeline_config(_write_config(tmp_path, body)) is not None
+    assert read_pipeline_config(
+        _write_config(tmp_path, body)).n_grad_components is None
 
 
 def test_the_sparse_cluster_limit_is_scoped_to_backend_step2(
