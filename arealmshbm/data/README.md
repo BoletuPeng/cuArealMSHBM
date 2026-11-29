@@ -17,7 +17,7 @@ re-cut when the layout changes). Verify downloads against the release's
 | asset | size | needed by |
 |---|---:|---|
 | `avg_mesh.tar.gz` | 4.5 MB | **everyone** |
-| `step0_inputs.tar.gz` | 82.7 MB | **everyone** |
+| `step0_inputs.tar.gz` | 82.7 MB | gMSHBM runs (step 0 reads it; cMSHBM / dMSHBM run no step 0) |
 
 ```bash
 curl -L -O https://github.com/BoletuPeng/cuArealMSHBM/releases/download/assets-v2/avg_mesh.tar.gz

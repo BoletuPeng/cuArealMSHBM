@@ -12,18 +12,18 @@ kernel. That NVRTC compile is process-global and one-shot; left
 unpaid, the first ``run_iter`` of a fresh process pays it inside
 ``em_total``.
 
-:func:`prewarm_step2_gpu` pays it on a daemon thread while step 0 runs
-(seconds of cover on any real cohort). It compiles the module and runs
-one 32x32 gemm, which pays cuBLAS's process-wide kernel-module load that
-the iteration-1 dense pass (K7) would otherwise charge to the first
-``run_iter``. cupy's cuBLAS handle is per thread, so that gemm cannot
-disturb the handle another thread is using.
+:func:`prewarm_step2_gpu` pays it on a daemon thread while the steps
+before step 2 run (seconds of cover on any real cohort). It compiles the
+module and runs one 32x32 gemm, which pays cuBLAS's process-wide
+kernel-module load that the iteration-1 dense pass (K7) would otherwise
+charge to the first ``run_iter``. cupy's cuBLAS handle is per thread, so
+that gemm cannot disturb the handle another thread is using.
 
 It allocates **no pinned staging slots**: those are deliberately left to
-the Session ctor, because the driver unconditionally drains both cupy
-pools after step 0 (``driver.py``, right after ``Step0StagePipeline.run``),
-so any pinned block allocated here would be handed straight back to the
-OS before step 2 ever starts.
+the Session ctor, because the driver drains both cupy pools at the end
+of a GPU step 0 and of a GPU step 1 (``driver.py``), so any pinned block
+allocated here would be handed straight back to the OS before step 2
+ever starts.
 
 Idempotent, swallow-all, daemon — same shape as
 ``step1_runners.prewarm_step1_gpu``: a prewarm failure only means the

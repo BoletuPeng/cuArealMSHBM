@@ -25,7 +25,8 @@ Anything not listed here is identical across variants.
 |---|---|---|---|
 | **Group prior file** | `priors/dMSHBM/Params_Final.mat` | `priors/cMSHBM/beta<B>/Params_Final.mat` | `priors/gMSHBM/beta<B>/Params_Final.mat` |
 | **Beta knob exists** | ❌ no `beta` arg | ✅ raw `beta` (no ×1000) | ✅ `beta * 1000` |
-| **Reads cohort.subjects[].gradient_*** | ❌ | ❌ | ✅ |
+| **Step 0 runs** (config carries `step0`, `backend_step0`, `n_grad_components`) | ❌ | ❌ | ✅ |
+| **Reads cohort.subjects[].gradient_*** | ❌ (`null`) | ❌ (`null`) | ✅ |
 | **`spatial_connect_prior`** (gradient term) | ❌ | ❌ | ✅ once per EM iter |
 | **`spatial_xyz_prior`** (sphere term) | ❌ | ✅ once per EM iter before comp_iter, and again after every `check_connectedness` inside it (from `iter_em = 1`) | ✅ inside comp_iter, only when `iter_em > 1` |
 | **`check_connectedness`** | ❌ | ✅ uses `RemoveIsolatedSurfaceComponents` then components > **1** \| dist > 0 | ✅ raw labels, components > **3** \| dist > 15 |

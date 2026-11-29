@@ -22,7 +22,7 @@ def write_cohort_manifest(
     project_dir: Path,
     subjects: Sequence[str],
     sessions: Sequence[str],
-    n_grad_components: int,
+    n_grad_components: Optional[int],
     profile_b2nd_paths: Sequence[Tuple[str, Path]],
 ) -> Path:
     """Field-level merge cohort.json from a run's per-subject outputs.
@@ -30,6 +30,8 @@ def write_cohort_manifest(
     Per-subject ``gradient_lh`` / ``gradient_rh`` record the pair step 0
     writes:
     ``project_dir/gradients/sub<S>/{lh,rh}_emb_<N>_distance_matrix.npy``.
+    A run without step 0 passes ``n_grad_components=None`` and its
+    subjects carry no gradient paths.
 
     ``profile_b2nd_paths`` is a list of ``(sub_id, path)`` tuples
     produced by :func:`pipeline.step1_runners.run_generate_profiles`.
@@ -46,14 +48,14 @@ def write_cohort_manifest(
     if not session_ids:
         raise ValueError("write_cohort_manifest: session list is empty.")
 
-    nc = int(n_grad_components)
+    nc = None if n_grad_components is None else int(n_grad_components)
     lh_grad_paths: List[Optional[str]] = []
     rh_grad_paths: List[Optional[str]] = []
     for sub_id in subject_ids:
         sub_dir = (project_dir / "gradients" / f"sub{sub_id}")
         for hemi, dst in (("lh", lh_grad_paths),
                            ("rh", rh_grad_paths)):
-            dst.append(relpath_or_abs(
+            dst.append(None if nc is None else relpath_or_abs(
                 project_dir,
                 sub_dir / f"{hemi}_emb_{nc}_distance_matrix.npy"))
 

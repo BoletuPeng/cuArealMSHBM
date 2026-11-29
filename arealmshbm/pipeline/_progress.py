@@ -75,13 +75,16 @@ Known limitations
 
 Step → sub_id model::
 
-    step0           per real subject id      ("1", "2", …)
+    step0           per real subject id      ("1", "2", …; gMSHBM only)
     step1           per real subject id      (subject-major generate_profiles)
-    step1_avg       sub_id="cohort"          (avg_profiles subgraph)
-    step1_ini       sub_id="cohort"          (ini_params subgraph)
+    step1_avg       sub_id="cohort"          (avg_profiles subgraph, Mode B only)
+    step1_ini       sub_id="cohort"          (ini_params subgraph, Mode B only)
     step1_mask      sub_id="cohort"          (radius_mask subgraph)
     step2           sub_id="cohort"          (coupled EM, Mode B only)
     step3           per real subject id
+
+A run's plan lists the slots of the steps it executes
+(:func:`build_plan_entries`), so a skipped step has no row.
 
 Performance contract
 --------------------
@@ -122,7 +125,10 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
+
+if TYPE_CHECKING:
+    from .plan import RunPlan
 
 
 _PROGRESS_FILENAME = "progress.jsonl"
@@ -405,25 +411,27 @@ COHORT_STEPS = (
 
 def build_plan_entries(
     subject_ids: Sequence[str],
-    *,
-    include_step2: bool,
+    plan: "RunPlan",
 ) -> List[Dict[str, str]]:
-    """Build the full ``entries`` list for one driver run.
+    """Build the full ``entries`` list for one driver run: the slots of
+    the steps ``plan`` runs, in execution order.
 
-    Real per-subject slots: ``step0``, ``step1``, ``step3``, one entry
-    per subject id (in input order). Cohort-level slots: ``step1_avg``,
-    ``step1_ini``, ``step1_mask`` always; ``step2`` only when
-    ``include_step2=True`` (Mode B).
+    Per-subject slots, one entry per subject id (in input order):
+    ``step1`` and ``step3`` always, ``step0`` when the plan runs it.
+    Cohort-level slots: ``step1_mask`` always, ``step1_avg`` and
+    ``step1_ini`` with step 1's group init, ``step2`` with step 2.
     """
     out: List[Dict[str, str]] = []
-    for sid in subject_ids:
-        out.append({"step": "step0", "sub_id": str(sid)})
+    if plan.run_step0:
+        for sid in subject_ids:
+            out.append({"step": "step0", "sub_id": str(sid)})
     for sid in subject_ids:
         out.append({"step": "step1", "sub_id": str(sid)})
-    out.append({"step": "step1_avg", "sub_id": COHORT_SUB_ID})
-    out.append({"step": "step1_ini", "sub_id": COHORT_SUB_ID})
+    if plan.run_step1_group_init:
+        out.append({"step": "step1_avg", "sub_id": COHORT_SUB_ID})
+        out.append({"step": "step1_ini", "sub_id": COHORT_SUB_ID})
     out.append({"step": "step1_mask", "sub_id": COHORT_SUB_ID})
-    if include_step2:
+    if plan.run_step2:
         out.append({"step": "step2", "sub_id": COHORT_SUB_ID})
     for sid in subject_ids:
         out.append({"step": "step3", "sub_id": str(sid)})

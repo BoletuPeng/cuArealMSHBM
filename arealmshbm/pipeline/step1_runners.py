@@ -120,8 +120,8 @@ def prewarm_step1_gpu(bold_pairs: Optional[Sequence[Tuple[str, str]]] = None,
     The nvCOMP binding is resolved first, synchronously, and a missing
     or unloadable ``nvidia-nvcomp-cu12`` is raised from here as
     ``ImportError``: ``backend='gpu'`` cannot run without it, and the
-    driver calls this before step 0, so the run fails at once rather
-    than after the whole cohort's gradients. The warm-up proper never
+    driver calls this before its first step, so the run fails at once
+    rather than after the whole cohort's gradients. The warm-up proper never
     raises -- a failure there only means the run pays the first-call
     cost itself, so it is logged at DEBUG rather than propagated.
 

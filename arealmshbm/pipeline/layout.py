@@ -15,10 +15,10 @@ Path conventions::
       pipeline_config.json            # user input
       cohort.json                     # driver-maintained cache record
       data_list/fMRI_list/{lh,rh}_sub<id>_sess<id>.txt
-      gradients/sub<id>/{lh,rh}_emb_<N>_distance_matrix.npy
+      gradients/sub<id>/{lh,rh}_emb_<N>_distance_matrix.npy   # gMSHBM only
       profiles_raw/sub<id>/sub<id>.profile.b2nd
-      profiles/avg_profile/{lh,rh}_avg_profile.npy
-      group/group.mat
+      profiles/avg_profile/{lh,rh}_avg_profile.npy            # Mode B only
+      group/group.mat                                         # Mode B only
       spatial_mask/spatial_mask.mat
       priors/<variant>/beta<X>/Params_Final.mat           # no beta<X>/ for dMSHBM
       ind_parcellation_<variant>/<T>_sess/beta<B>/Ind_parcellation_MSHBM_sub<id>_*.mat

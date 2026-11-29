@@ -102,22 +102,18 @@ produced by prior step1 runs on the same cohort, so users can run
 subgraphs incrementally (e.g. generate_profiles in one invocation,
 avg_profiles in another) without losing earlier paths.
 
-Subgraph coverage by mode:
+Subgraph coverage by mode — the driver runs the subgraphs whose output
+something reads (``arealmshbm/pipeline/plan.py``):
 
-* **Mode A** (HCP-prior, production path) consumes step 1's
-  ``generate_profiles`` output (per-subject .b2nd) via cohort.json.
-  Step 3 reads the spatial mask that ``radius_mask`` writes into the
-  project (``spatial_mask/spatial_mask.mat``), so that subgraph
-  is needed too; ``avg_profiles`` + ``ini_params`` are not needed
-  because the group prior comes pre-trained.
-* **Mode B** (self-trained prior) consumes all four subgraphs:
+* **Mode A** (HCP-prior, production path) runs ``generate_profiles``
+  (per-subject .b2nd, named in cohort.json) and ``radius_mask`` (the
+  spatial mask step 3 reads). ``avg_profiles`` + ``ini_params`` do not
+  run: ``group.mat`` seeds step 2's EM, and Mode A's group prior comes
+  pre-trained.
+* **Mode B** (self-trained prior) runs all four subgraphs:
   ``generate_profiles`` per (subject, session), then ``avg_profiles``
   + ``ini_params`` to seed step 2's EM, ``radius_mask`` for the
-  spatial prior. cohort.json points step 2 at all of them.
-
-The driver runs all four subgraphs in both modes — Mode A simply has
-no consumer for two of the artifacts. cohort.json therefore always
-names ``group.mat`` and the avg-profile ``.npy`` pair.
+  spatial prior.
 
 ## Module / file map
 
@@ -236,7 +232,7 @@ supercall):
   (`gifti_bold_gpu.iter_subject_bold_gpu`), full
   stop: `nvidia-nvcomp-cu12` is a hard dependency of the GPU backend.
   A missing or unloadable install is an `ImportError`, raised by
-  `prewarm_step1_gpu` before step 0 on the driver path (at ingest for
+  `prewarm_step1_gpu` before the first step on the driver path (at ingest for
   a direct leaf call). A CPU-reader ingest (`read_surface_gifti` on an
   8-worker pool + H2D, byte-identical output) measured 0.56 s/subject
   against nvCOMP's 0.17 s (2026-09-18). `test_gifti_readers.py` pins the
@@ -341,8 +337,10 @@ wanted.
 Cold start in a fresh process is 3.2 s; with `prewarm_step1_gpu`
 (RawKernel NVRTC compiles, cuBLAS handle, nvCOMP load, pinned
 staging — 1.9 s) taken off the timed path the first run is 1.2 s. The
-driver starts that prewarm on a daemon thread before step 0 and joins
-it in `run()`'s `finally`.
+driver starts that prewarm on a daemon thread before the first step
+and joins it in `run()`'s `finally`. A gMSHBM run hides it behind
+step 0; a cMSHBM / dMSHBM run has no step 0 for it to overlap, so
+step 1's wall includes it.
 
 CPU backend on the same data, cold single run: 13.9 s
 (generate_profiles 7.7, avg 0.30, ini 1.43, radius_mask 4.49). It
