@@ -19,7 +19,6 @@
     "watershed_steps": 50,
     "watershed_frac": 1.0,
     "downsample": 3.2,
-    "emb_output_format": "npy",
     "save_geodesic_distance": false,
     "save_edge_density": false
   },

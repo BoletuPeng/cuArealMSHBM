@@ -20,9 +20,8 @@ the manifest, the loader raises at construction.
 
 BOLD: per-subject bitpacked ``.b2nd`` (only on-disk format supported).
 
-Gradient: per-hemi ``.npy`` (preferred, step0 output) or per-hemi
-``.mat`` (CBIG MATLAB output); the loader sniffs the suffix on the
-cohort.json path and routes accordingly.
+Gradient: the per-hemi ``.npy`` pair step 0 writes, at the cohort.json
+paths.
 
 Both loaders return per-subject **internal-layout** arrays matching
 what the step-2 master kernel expects:
@@ -356,8 +355,7 @@ class SubjectGradientLoader:
 
     Constructed from a :class:`CohortManifest` + ``project_dir``. Each
     subject's gradient paths come from ``gradient_lh`` / ``gradient_rh``
-    fields in the cohort. Both ``.npy`` (step0 output) and ``.mat``
-    (CBIG MATLAB output) read through
+    fields in the cohort: step 0's ``.npy`` pair, read through
     :func:`arealmshbm.data_io.fetch_data.read_gradient_emb`; ``dims``
     peeks the ``.npy`` header without loading the payload.
 
@@ -392,6 +390,12 @@ class SubjectGradientLoader:
             self._grad_paths.append((lh, rh))
             self._subject_ids.append(sub.id)
         for i, (lh, rh) in enumerate(self._grad_paths):
+            if lh.suffix.lower() != ".npy" or rh.suffix.lower() != ".npy":
+                raise ValueError(
+                    f"SubjectGradientLoader: cohort.subjects[{i}] "
+                    f"(id={self._subject_ids[i]!r}) gradient files must "
+                    f"be the .npy pair step 0 writes: lh={lh} rh={rh}"
+                )
             if not lh.exists() or not rh.exists():
                 raise FileNotFoundError(
                     f"SubjectGradientLoader: cohort.subjects[{i}] "
@@ -399,27 +403,7 @@ class SubjectGradientLoader:
                     f"missing on disk: lh={lh} rh={rh}"
                 )
 
-        # ``format`` is determined by sub 1's suffix; all subjects must
-        # agree (no mixed-format cohorts).
-        first_suffix = self._grad_paths[0][0].suffix.lower()
-        for i, (lh, rh) in enumerate(self._grad_paths):
-            if lh.suffix.lower() != first_suffix or rh.suffix.lower() != first_suffix:
-                raise ValueError(
-                    f"SubjectGradientLoader: cohort.subjects[{i}] "
-                    f"has mixed gradient suffix ({lh.suffix}, "
-                    f"{rh.suffix}) vs first-subject {first_suffix!r}; "
-                    f"all subjects must use the same gradient format."
-                )
-        if first_suffix == ".npy":
-            self.format = "npy"
-        elif first_suffix == ".mat":
-            self.format = "mat"
-        else:
-            raise ValueError(
-                f"SubjectGradientLoader: unsupported gradient suffix "
-                f"{first_suffix!r}; expected .npy or .mat."
-            )
-
+        self.format = "npy"
         self._dims_cache: Optional[Tuple[int, int]] = None
 
     def dims(self) -> Tuple[int, int]:
@@ -427,21 +411,13 @@ class SubjectGradientLoader:
         if self._dims_cache is not None:
             return self._dims_cache
         lh_p, rh_p = self._grad_paths[0]
-        if self.format == "npy":
-            # mmap header read avoids decompressing the full payload.
-            lh = np.load(lh_p, mmap_mode="r")
-            rh = np.load(rh_p, mmap_mode="r")
-            N_d = int(lh.shape[0] + rh.shape[0])
-            D_d = int(lh.shape[1])
-            if D_d < self.n_components or rh.shape[1] < self.n_components:
-                raise ValueError(
-                    f"gradient .npy has D_grad < {self.n_components}"
-                )
-            self._dims_cache = (N_d, self.n_components)
-            return self._dims_cache
-        # .mat
-        lh = read_gradient_emb(lh_p, self.n_components)
-        rh = read_gradient_emb(rh_p, self.n_components)
+        # mmap header read avoids loading the full payload.
+        lh = np.load(lh_p, mmap_mode="r")
+        rh = np.load(rh_p, mmap_mode="r")
+        if lh.shape[1] < self.n_components or rh.shape[1] < self.n_components:
+            raise ValueError(
+                f"gradient .npy has D_grad < {self.n_components}"
+            )
         self._dims_cache = (int(lh.shape[0] + rh.shape[0]), self.n_components)
         return self._dims_cache
 

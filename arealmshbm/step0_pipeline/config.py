@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Literal, Optional, Tuple
+from typing import Any, Callable, Optional, Tuple
 from arealmshbm.pipeline.config import _VALID_BACKENDS
 
 
@@ -65,18 +65,6 @@ class Step0Config:
     bold_provider: Optional[Callable[[int], Any]] = field(
         default=None, repr=False
     )
-
-    # ── emb output format ──
-    # The 100-component embedding ``emb`` is the per-subject artifact
-    # steps 2 and 3 read back from disk. .npy is
-    # ~6× faster to read than scipy.io.loadmat on the same dense fp32
-    # array (no MATLAB header parse, no struct overhead) and is
-    # self-describing about shape/dtype.
-    #   'npy'  — write {lh,rh}_emb_<nc>_distance_matrix.npy. Default.
-    #   'mat'  — write the CBIG MATLAB .mat (key 'emb').
-    #   'both' — write both, for a downstream tool that reads the
-    #            CBIG .mat alongside the .npy.
-    emb_output_format: Literal["npy", "mat", "both"] = "npy"
 
     # 'cpu' = numba / BLAS / scipy CPU path (default).
     # 'gpu' = CuPy backend for subgraphs A-C (fc_similarity,

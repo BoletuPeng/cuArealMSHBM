@@ -6,9 +6,8 @@ Two layers:
   ``.b2nd`` + ``cohort.json`` + a hand-written ``group.mat`` / spatial
   mask / gradients; ``load_project`` loads it with a tiny fake mesh
   standing in for ``load_avg_mesh`` — the Session tests get their
-  cohort through the same pair) — it exercises both gradient formats,
-  the per-subject reader, ``overlap`` on and off, and the medial-wall
-  contract;
+  cohort through the same pair) — it exercises the per-subject
+  reader, ``overlap`` on and off, and the medial-wall contract;
 * a **bench-backed** layer (``MSHBM_STEP2_BENCH_DIR``, default
   ``testdata/step2_bench``) asserting that every field equals what the
   dense ``Step2Pipeline.load_inputs`` path would have produced —
@@ -24,9 +23,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import scipy.io as sio
 
-from arealmshbm.data_io.cohort import backfill_cohort_json
 from arealmshbm.data_io.profile_io import profile_path, write_subject_profile_tnd
 from arealmshbm.step2_init.boundary_mask import build_step2_boundary_mask
 from arealmshbm.step2_io import load_step2_sparse_inputs
@@ -47,11 +44,10 @@ BENCH_DIR = Path(os.environ.get("MSHBM_STEP2_BENCH_DIR", "testdata/step2_bench")
 # ─────────────────────────────────────────────────────────────────────
 # Synthetic tests
 # ─────────────────────────────────────────────────────────────────────
-@pytest.mark.parametrize("grad_fmt", ["npy", "mat"])
 @pytest.mark.parametrize("overlap", [True, False])
-def test_synthetic_project_round_trip(tmp_path: Path, grad_fmt: str,
+def test_synthetic_project_round_trip(tmp_path: Path,
                                       overlap: bool) -> None:
-    cfg, refs = make_project(tmp_path, grad_fmt=grad_fmt)
+    cfg, refs = make_project(tmp_path)
 
     inp = load_project(cfg, refs, overlap=overlap)
 
@@ -147,15 +143,17 @@ def test_dmshbm_needs_no_gradient(tmp_path: Path) -> None:
     assert inp.grad_reader is None and inp.D_grad == 0
 
 
-def test_mixed_gradient_suffix_raises(tmp_path: Path) -> None:
-    """Subject 1 with an lh ``.npy`` and an rh ``.mat`` is rejected."""
+def test_gradient_path_that_is_not_npy_is_refused(tmp_path: Path) -> None:
+    """The loader names the subject whose cohort entry is not a ``.npy``
+    pair, at construction."""
     cfg, refs = make_project(tmp_path)
-    rh = tmp_path / "gradients" / "sub1" / "rh_emb_4_distance_matrix.npy"
-    sio.savemat(rh.with_suffix(".mat"), {"emb": np.load(rh)})
-    rh.unlink()
-    backfill_cohort_json(tmp_path, subjects=["1", "2"], sessions=["1", "2"],
-                         n_grad_components=4)
-    with pytest.raises(ValueError, match="mixed gradient suffix"):
+    cj = tmp_path / "cohort.json"
+    text = cj.read_text(encoding="utf-8")
+    assert text.count("rh_emb_4_distance_matrix.npy") == 2
+    cj.write_text(text.replace("rh_emb_4_distance_matrix.npy",
+                               "rh_emb_4_distance_matrix.dat"),
+                  encoding="utf-8")
+    with pytest.raises(ValueError, match=r"subjects\[0\].*must be the \.npy pair"):
         load_project(cfg, refs)
 
 

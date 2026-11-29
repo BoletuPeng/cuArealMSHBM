@@ -26,7 +26,7 @@ Covered:
   - cMSHBM × backend_step3=gpu accepted
   - Per-step validator range / positivity checks
   - Non-default round-trip across all four step blocks
-  - emb_output_format / bold_cache_mode enum rejection at parse time
+  - bold_cache_mode enum rejection at parse time
   - backend_step{0..3} enum rejection
 """
 from __future__ import annotations
@@ -72,7 +72,6 @@ def _complete_step0() -> dict:
         "block_a": 3, "block_b": 10,
         "watershed_steps": 50, "watershed_frac": 1.0,
         "downsample": 3.2,
-        "emb_output_format": "npy",
         "save_geodesic_distance": False,
         "save_edge_density": False,
     }
@@ -549,14 +548,6 @@ def test_num_clusters_rejects_bool(tmp_path: Path) -> None:
 # ─────────────────────────────────────────────────────────────────────
 # Enum checks at parser layer (not validator)
 # ─────────────────────────────────────────────────────────────────────
-def test_step0_emb_output_format_rejects_invalid(tmp_path: Path) -> None:
-    body = _full_v2_modeB()
-    body["step0"]["emb_output_format"] = "hdf5"
-    p = _write_config(tmp_path, body)
-    with pytest.raises(ValueError, match=r"step0\.emb_output_format.*one of"):
-        read_pipeline_config(p)
-
-
 def test_step2_bold_cache_mode_rejects_invalid(tmp_path: Path) -> None:
     body = _full_v2_modeB()
     body["step2"]["bold_cache_mode"] = "lazy"
@@ -658,7 +649,6 @@ def test_full_v2_roundtrip_non_default(tmp_path: Path) -> None:
         "block_a": 4, "block_b": 12,
         "watershed_steps": 60, "watershed_frac": 0.8,
         "downsample": 4.0,
-        "emb_output_format": "both",
         "save_geodesic_distance": True,
         "save_edge_density": True,
     }
@@ -698,11 +688,10 @@ def test_full_v2_roundtrip_non_default(tmp_path: Path) -> None:
     assert (cfg.w, cfg.c) == (80, 20)
     assert cfg.n_grad_components == 150
 
-    # step0 — all 12 (including save_edge_density)
+    # step0 — all 9
     s0 = cfg.step0
     assert (s0.sub_FC, s0.sub_verts, s0.block_a, s0.block_b) == (120, 250, 4, 12)
     assert (s0.watershed_steps, s0.watershed_frac, s0.downsample) == (60, 0.8, 4.0)
-    assert s0.emb_output_format == "both"
     assert s0.save_geodesic_distance is True
     assert s0.save_edge_density is True
 

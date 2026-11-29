@@ -4,23 +4,21 @@ files ``cohort.json`` names.
 Those files are the whole step 0 → step 3 hand-off, so both backends'
 readers — ``fetch_data`` (cpu) and ``fetch_gradient`` (gpu) — must
 return the subject's lh file stacked over its rh file, cut to
-``n_grad_components`` columns, in either format step 0 writes.
+``n_grad_components`` columns.
 
 Written by Boletu Peng <zesheng.peng.21@ucl.ac.uk>
 """
 from __future__ import annotations
 
 import numpy as np
-import pytest
 
 from arealmshbm.data_io import fetch_data
 from arealmshbm.step2_io.tests._synthetic_project import make_project
 from arealmshbm.step3_pipeline.sparse_inputs import fetch_gradient
 
 
-@pytest.mark.parametrize("fmt", ["npy", "mat"])
-def test_both_readers_return_the_cohort_files(tmp_path, fmt):
-    cfg, refs = make_project(tmp_path, S=2, T=2, grad_fmt=fmt)
+def test_both_readers_return_the_cohort_files(tmp_path):
+    cfg, refs = make_project(tmp_path, S=2, T=2)
     lab = np.full(refs["n_h"], 2, dtype=np.int32)
     lab[refs["mw"]] = 1                              # 1 == medial wall
     mesh = {"MARS_label": lab}

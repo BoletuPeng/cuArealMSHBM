@@ -58,7 +58,7 @@ Step0Pipeline.run(cfg)                                         [arealmshbm/step0
 └── save()
     ├── edge_density.npy                     (only with cfg.save_edge_density)
     ├── {lh,rh}_gradient_distance_matrix.npy (only with cfg.save_geodesic_distance)
-    └── {lh,rh}_emb_<num_comp>_distance_matrix.npy   (default; .mat via cfg.emb_output_format)
+    └── {lh,rh}_emb_<num_comp>_distance_matrix.npy
 ```
 
 The embedding files are step 0's whole hand-off: `cohort.json` records

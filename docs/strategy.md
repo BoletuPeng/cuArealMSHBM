@@ -35,7 +35,7 @@ one orchestrator folder per step. New steps follow the same shape:
   that is unlikely to recur, don't add a `variant.py` to other steps
   without an analogous reason.
 - **IO leaves are shared across steps** — `data_io/` holds readers
-  for the gradient `.mat`/`.npy`, the bit-packed `.b2nd` profile, group
+  for the gradient `.npy`, the bit-packed `.b2nd` profile, group
   prior, and spatial mask. New steps reuse these; format-specific
   per-step loaders live under `step<N>_io/` only when the new format
   doesn't fit the shared shape (see `step2_io/` for an example).

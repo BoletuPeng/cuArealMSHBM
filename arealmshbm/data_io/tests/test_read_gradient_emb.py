@@ -12,38 +12,27 @@ import pytest
 from arealmshbm.data_io.fetch_data import read_gradient_emb
 
 
-def test_npy_and_mat_agree(tmp_path: Path):
-    from scipy.io import savemat
-    emb = np.random.default_rng(3).standard_normal((40, 8)).astype(np.float32)
+def test_reads_the_leading_components_as_fp32(tmp_path: Path):
+    """An fp64 file comes back fp32: the reader converts, it does not
+    pass the on-disk dtype through."""
+    emb = np.random.default_rng(3).standard_normal((40, 8))
+    assert emb.dtype == np.float64
     np.save(tmp_path / "g.npy", emb)
-    savemat(tmp_path / "g.mat", {"emb": emb.astype(np.float64)})
     a = read_gradient_emb(tmp_path / "g.npy", 5)
-    b = read_gradient_emb(tmp_path / "g.mat", 5)
-    assert a.shape == b.shape == (40, 5)
-    assert a.dtype == b.dtype == np.float32
-    assert np.array_equal(a, b)
-    assert np.array_equal(a, emb[:, :5])
+    assert a.shape == (40, 5)
+    assert a.dtype == np.float32
+    assert a.flags["C_CONTIGUOUS"]
+    assert np.array_equal(a, emb[:, :5].astype(np.float32))
 
 
-def test_missing_emb_names_the_file(tmp_path: Path):
-    from scipy.io import savemat
-    p = tmp_path / "g.mat"
-    savemat(p, {"not_emb": np.zeros((4, 4))})
-    with pytest.raises(KeyError, match=r"'emb'.*g\.mat"):
-        read_gradient_emb(p, 2)
+def test_a_path_that_is_not_npy_is_refused(tmp_path: Path):
+    with pytest.raises(ValueError, match=r"must be the \.npy.*g\.dat"):
+        read_gradient_emb(tmp_path / "g.dat", 5)
 
 
-def test_missing_emb_v73_names_the_file(tmp_path: Path):
-    h5py = pytest.importorskip("h5py")
-    p = tmp_path / "g73.mat"
-    with h5py.File(p, "w", userblock_size=512) as f:
-        f.create_dataset("not_emb", data=np.zeros((4, 4)))
-    # A MAT v7.3 file is HDF5 with a 512-byte MATLAB user block.
-    with open(p, "r+b") as fh:
-        fh.write(b"MATLAB 7.3 MAT-file".ljust(116, b" ")
-                 + b"\x00" * 8 + b"\x00\x02" + b"IM")
-    with pytest.raises(KeyError, match=r"'emb'.*g73\.mat"):
-        read_gradient_emb(p, 2)
+def test_missing_file_names_the_path(tmp_path: Path):
+    with pytest.raises(FileNotFoundError, match=r"g\.npy"):
+        read_gradient_emb(tmp_path / "g.npy", 5)
 
 
 def test_too_few_components(tmp_path: Path):

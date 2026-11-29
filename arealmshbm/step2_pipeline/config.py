@@ -37,7 +37,7 @@ class Step2Config:
         project_dir/
           cohort.json                                    (roster + per-subject paths)
           profiles_raw/sub<S>/sub<S>.profile.b2nd        (per-subject BOLD)
-          gradients/sub<S>/{lh,rh}_emb_<N>_*.npy|.mat    (gMSHBM only)
+          gradients/sub<S>/{lh,rh}_emb_<N>_*.npy         (gMSHBM only)
           group/group.mat
           spatial_mask/spatial_mask.mat
     num_sub : S — number of subjects in the training cohort.

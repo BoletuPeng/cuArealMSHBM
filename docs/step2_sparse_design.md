@@ -562,10 +562,8 @@ def load_step2_sparse_inputs(cfg: Step2Config, *, overlap: bool = True) -> Step2
   (§2.2): the eager device cache is filled through the reader on a 2-slot page-locked
   ring; the stream-mode host cache is built when `S·T·N·Db ≤ 0.5 × available host RAM`
   (psutil), else stream mode decodes per visit (2·S·47 ms per EM iter).
-* gradient: `data_io.fetch_data.read_gradient_emb` per hemisphere (`.npy` or `.mat`,
-  the same reader step 3 uses), concatenated to `(N, Dg)` fp32, no T replication.
-  All subjects share one suffix: `SubjectGradientLoader` rejects a mixed cohort on
-  both backends.
+* gradient: `data_io.fetch_data.read_gradient_emb` per hemisphere (`.npy`, the same
+  reader step 3 uses), concatenated to `(N, Dg)` fp32, no T replication.
 * `group.mat`: `mat5_stream.read_fields(path, {'mtc'})` — streaming inflate
   (isal_zlib) that never inflates the 22 MB
   `lambda` field's body: the container cursor advances by the raw element size,

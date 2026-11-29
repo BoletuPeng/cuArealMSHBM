@@ -27,9 +27,9 @@ def write_cohort_manifest(
 ) -> Path:
     """Field-level merge cohort.json from a run's per-subject outputs.
 
-    Per-subject ``gradient_lh`` / ``gradient_rh`` are probed from
-    ``project_dir/gradients/sub<S>/{lh,rh}_emb_<N>_distance_matrix.{npy,mat}``
-    and recorded as .npy if present, else .mat.
+    Per-subject ``gradient_lh`` / ``gradient_rh`` record the pair step 0
+    writes:
+    ``project_dir/gradients/sub<S>/{lh,rh}_emb_<N>_distance_matrix.npy``.
 
     ``profile_b2nd_paths`` is a list of ``(sub_id, path)`` tuples
     produced by :func:`pipeline.step1_runners.run_generate_profiles`.
@@ -53,10 +53,9 @@ def write_cohort_manifest(
         sub_dir = (project_dir / "gradients" / f"sub{sub_id}")
         for hemi, dst in (("lh", lh_grad_paths),
                            ("rh", rh_grad_paths)):
-            npy_p = sub_dir / f"{hemi}_emb_{nc}_distance_matrix.npy"
-            mat_p = sub_dir / f"{hemi}_emb_{nc}_distance_matrix.mat"
-            chosen = npy_p if npy_p.exists() else mat_p
-            dst.append(relpath_or_abs(project_dir, chosen))
+            dst.append(relpath_or_abs(
+                project_dir,
+                sub_dir / f"{hemi}_emb_{nc}_distance_matrix.npy"))
 
     profile_b2nd_by_id: Dict[str, str] = {
         str(key): relpath_or_abs(project_dir, path)
