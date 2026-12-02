@@ -2,8 +2,10 @@
 
 `profiles_raw/sub<S>/sub<S>.profile.b2nd` is the
 production format for the binary 0/1 RSFC profile that step1 emits and
-step1's avg_profiles / step2's BOLD loader / step3's `fetch_data` (`cpu`)
-and `fetch_packed_bold_TND` (`gpu`) consume. One on-disk format:
+step2's BOLD loader / step3's `fetch_data` (`cpu`) and
+`fetch_packed_bold_TND` (`gpu`) consume (step1's own average folds the
+packed sessions in as they are computed; only its disk-reading entry
+reads the files). One on-disk format:
 **bitpacked uint8**.
 
 ## Format
@@ -21,18 +23,17 @@ and `fetch_packed_bold_TND` (`gpu`) consume. One on-disk format:
   roughly neutral but LZ4 still picks up the long runs at medial wall
   / sparse-active regions that survive packing.
 
-## Writing: one shot or one session at a time
+## Writing: one session at a time
 
-Two writers, one format. `write_subject_profile_tnd(path, arr_tnd)`
-takes the whole unpacked binary `(T, N, D)` subject and packs it
-(the CPU stage pipeline's writer); `SubjectProfileStreamWriter(path,
-T=, N=, D_unpacked=)` takes already-packed `(N, ⌈D/8⌉)` slabs a
-**session** at a time — `write_session(t, slab)` compresses exactly
-chunk `t`, `close()` finalises (the GPU leaf's writer, and the way
-to write packed bytes verbatim). Both chunk by one session, so the two
-produce the same payload: same `chunks`, same auto-computed `blocks`,
-same LZ4-5 + bitshuffle `cparams`, same three vlmeta keys. Readers
-cannot tell them apart.
+One writer. `SubjectProfileStreamWriter(path, T=, N=, D_unpacked=)`
+takes already-packed `(N, ⌈D/8⌉)` slabs a **session** at a time —
+`write_session(t, slab)` compresses exactly chunk `t`, `close()`
+finalises. Both step-1 backends pack each session as it is computed
+(the CPU leaf with `_binarize_mwzero_pack_kernel`, the GPU leaf with
+`binarize_mwzero_pack_cupy`, the same bytes) and stream it through
+this writer, so no backend ever holds a whole subject, packed or not.
+The frame: `chunks=(1, N, ⌈D/8⌉)`, auto-computed `blocks`, LZ4-5 +
+bitshuffle, the three vlmeta keys.
 
 `format_version` is stamped **last**, by `close()`, after every session
 chunk has been written (`D_unpacked` / `bit_order` are stamped up
@@ -109,8 +110,11 @@ Step 3 reads the same bytes two ways, one per backend:
   mean / inverse norm with no unpack. Padding bits must be zero
   (checked per subject).
 
-Step1's `avg_profiles` subgraph reads packed bytes and accumulates over
-set bits without ever materializing a fp32 BOLD slab:
+Step1's `avg_profiles` subgraph accumulates over the set bits of the
+packed sessions without ever materializing a fp32 BOLD slab — in the
+driver from each session as its leaf packs it (the accumulator is the
+leaf's `on_packed` hook on both backends), from these files only on
+its disk-reading entry:
 
 * CPU: numba kernel `_accum_packed_session_inplace_kernel` (in
   [`avg_profiles/_kernels.py`](../arealmshbm/avg_profiles/_kernels.py))

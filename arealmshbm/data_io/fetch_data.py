@@ -52,10 +52,10 @@ def _read_b2nd_series_packed(b2nd_path: Path,
     (``series(medial_mask, :) = 0;`` right after ``CBIG_MSHBM_read_fmri``,
     before demean+normalize) — it is the algorithm's MW-zero-before-
     normalize step, not a defensive guard, and it is stated here at
-    the reader for MATLAB parity. Files written by the step-1 binarize
-    writer already satisfy it — ``_apply_mw_zero`` /
-    ``binarize_mwzero_pack_cupy`` zero MW on the source before packing
-    — so on those the pass is a no-op; a ``.b2nd`` from any other
+    the reader for MATLAB parity. Files written by step 1 already
+    satisfy it — ``_binarize_mwzero_pack_kernel`` /
+    ``binarize_mwzero_pack_cupy`` emit MW rows as zero bytes — so on
+    those the pass is a no-op; a ``.b2nd`` from any other
     writer is not guaranteed MW-zero. The step-3 ``gpu`` backend does
     not come through here and zeros MW on device instead.
 

@@ -25,7 +25,8 @@ import scipy.io as sio
 import scipy.sparse as sp
 
 from arealmshbm.data_io.cohort import backfill_cohort_json
-from arealmshbm.data_io.profile_io import profile_path, write_subject_profile_tnd
+from arealmshbm.data_io.profile_io import profile_path
+from arealmshbm.data_io.tests._profile_fixture import write_binary_profile
 from arealmshbm.step2_io import load_step2_sparse_inputs
 from arealmshbm.step2_pipeline.config import Step2Config
 
@@ -62,8 +63,8 @@ def make_project(root: Path, *, S: int = 2, T: int = 2, n_h: int = 9,
                 raw[:, n_h + mw_idx, :] = 0.0       # RH medial wall
         else:
             raw = np.ascontiguousarray(bold[s - 1])
-        write_subject_profile_tnd(profile_path(root, str(s)),
-                                  np.ascontiguousarray(raw))
+        write_binary_profile(profile_path(root, str(s)),
+                             np.ascontiguousarray(raw))
         raws.append(raw)
 
     grads = []

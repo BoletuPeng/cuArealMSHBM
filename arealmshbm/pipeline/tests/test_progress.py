@@ -565,7 +565,7 @@ def test_step0_stage_pipeline_emits_running_and_terminal() -> None:
 
 def test_step1_stage_pipeline_emits_running_and_terminal() -> None:
     """``_prime_loop`` opens with ``running``; ``_finish`` closure in
-    ``_stage_ASSEM`` is the single terminal chokepoint for done /
+    ``_stage_WRITE`` is the single terminal chokepoint for done /
     failed. The closure is a structural guarantee — but only as long
     as it actually contains both terminal emit branches."""
     src = _read_module_source("arealmshbm/pipeline/_step1_stage_pipeline.py")
@@ -576,34 +576,19 @@ def test_step1_stage_pipeline_emits_running_and_terminal() -> None:
     assert '"failed"' in src, "step1 missing failed emit (in _finish?)"
 
 
-def test_step1_stage_pipeline_pops_buffer_on_failure() -> None:
-    """When a per-session failure arrives for a sub
-    that already has a partial bucket in ``buffers``, the bucket
-    must be popped so its bitpacked slabs (~4 MB per session on
-    fsa6 K=400, unbounded across failures in one run) become
-    collectable. Pin the pop call in the failure path."""
-    src = _read_module_source("arealmshbm/pipeline/_step1_stage_pipeline.py")
-    # The two paths that drop a sub mid-flight: the upstream-failure
-    # branch and the assembly-exception branch.
-    assert src.count("buffers.pop(work.sub_id, None)") >= 2, (
-        "step1 _stage_ASSEM lost one of its buffer.pop calls — the "
-        "failure path leaks the partial slab bucket"
-    )
-
-
 def test_step1_stage_pipeline_suppresses_failed_then_done() -> None:
     """A per-session failure followed by later sessions of the same
-    subject assembling + writing successfully could emit ``failed``
-    then ``done`` in that order. Pin the "first terminal wins"
-    suppression in ``_stage_ASSEM`` so a refactor cannot silently
-    allow out-of-order terminals."""
+    subject writing successfully could emit ``failed`` then ``done``
+    in that order. Pin the "first terminal wins" suppression in
+    ``_stage_WRITE`` so a refactor cannot silently allow out-of-order
+    terminals."""
     src = _read_module_source("arealmshbm/pipeline/_step1_stage_pipeline.py")
     # Sentinel: the ``terminated`` set is the carrier of the
     # suppression invariant. Removing or renaming it should fail
     # this test and force the refactor to consciously re-derive
     # "first terminal wins."
     assert "terminated: set[str]" in src or "terminated = set()" in src, (
-        "step1 _stage_ASSEM lost its per-subject ``terminated`` set — "
+        "step1 _stage_WRITE lost its per-subject ``terminated`` set — "
         "failed→done ordering is not suppressed"
     )
     # _finish's idempotency guard must also be present.

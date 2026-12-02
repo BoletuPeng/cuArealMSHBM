@@ -16,28 +16,30 @@ written path) so the caller can thread data through memory between
 subgraphs and write cohort.json from the result. The disk writes are
 the *cache*, not the bus.
 
-GPU path (``backend='gpu'``)
-----------------------------
-On the GPU backend the four subgraphs are chained **in memory and on
-device**. The .b2nd, .npy and group.mat writes run on background
-threads; the caller joins them at the end (:func:`join_step1_writers`),
-except a multi-subject cohort's .b2nd writes, which
-``run_generate_profiles`` joins per subject. The spatial-mask write is
-synchronous:
+In-memory chain
+---------------
+On both backends the four subgraphs are chained **in memory** (on
+device for ``backend='gpu'``). The .npy and group.mat writes run on
+background threads; the caller joins them at the end
+(:func:`join_step1_writers`). The spatial-mask write is synchronous:
 
-    generate_profiles  → per-subject .b2nd (write in flight); every
-                         session's packed slab is folded into the
-                         cohort sums ON DEVICE as it is packed
-                         (``avg_accumulator``, :func:`make_avg_accumulator`)
-    avg_profiles       ← the accumulator: device fp32 means
-                         (``lh_avg_dev`` / ``rh_avg_dev``; .npy write in flight)
-    ini_params         ← device means (no host round trip; group.mat
+    generate_profiles  → per-subject .b2nd; every session's packed slab
+                         is folded into the cohort sums as it is packed
+                         (``avg_accumulator``, :func:`make_avg_accumulator`;
+                         host sums on CPU, device sums on GPU)
+    avg_profiles       ← the accumulator: fp32 means (GPU: device
+                         ``lh_avg_dev`` / ``rh_avg_dev`` too; .npy
                          write in flight)
+    ini_params         ← those means (GPU: no host round trip;
+                         group.mat write in flight)
     radius_mask        ← group labels only (mesh geodesics, no cohort
                          input; spatial_mask.mat written synchronously)
 
-The CPU backend runs the disk-mediated flow (stage pipeline →
-.b2nd → avg reads it back).
+The .b2nd writes: the CPU stage pipeline streams each session to disk
+and closes every file before it returns; the GPU leaf writes on a
+background thread, joined per subject in a multi-subject cohort and
+by :func:`join_step1_writers` for a single subject. Nothing reads the
+.b2nd files back within step 1.
 
 Group-labels resolution is shared (``resolve_group_labels``) — both
 ``run_ini_params`` and ``run_radius_mask`` consume the same pair.
@@ -204,25 +206,32 @@ class PendingSubjectWrite(NamedTuple):
     handle: Any
 
 
-def make_avg_accumulator(*, num_sess: int):
-    """The cohort's
+def make_avg_accumulator(*, num_sess: int, backend: str):
+    """The cohort's ``(V_lh, D)`` / ``(V_rh, D)`` fp32 sums, sized from
+    the mesh -- ``D`` is the seed count the profile leaf packs along
+    (:func:`~arealmshbm.generate_profiles.profiles.subject_seed_and_mw`)
+    -- expecting ``num_sess`` sessions per subject:
+    :class:`~arealmshbm.avg_profiles.avg_profiles.HostPackedProfileAccumulator`
+    on ``backend='cpu'``, the device
     :class:`~arealmshbm.avg_profiles.avg_profiles_gpu.PackedProfileAccumulator`
-    (GPU backend): ``(V_lh, D)`` / ``(V_rh, D)`` fp32 device sums sized
-    from the mesh -- ``D`` is the seed count the profile leaf packs
-    along, from the same ``subject_seed_and_mw`` call the leaf makes --
-    expecting ``num_sess`` sessions per subject. Hand it to
+    on ``'gpu'``. Hand it to
     ``run_generate_profiles(avg_accumulator=...)``, then to
-    ``run_avg_profiles(accumulator=...)``.
+    ``run_avg_profiles(accumulator=...)``, with the same backend.
     """
-    from arealmshbm.avg_profiles.avg_profiles_gpu import (
-        PackedProfileAccumulator,
-    )
-    from arealmshbm.generate_profiles.profiles_subject_gpu import (
-        subject_seed_and_mw,
-    )
+    from arealmshbm.generate_profiles.profiles import subject_seed_and_mw
+
+    if backend == "gpu":
+        from arealmshbm.avg_profiles.avg_profiles_gpu import (
+            PackedProfileAccumulator as acc_cls,
+        )
+    elif backend == "cpu":
+        from arealmshbm.avg_profiles.avg_profiles import (
+            HostPackedProfileAccumulator as acc_cls,
+        )
+    else:
+        raise ValueError(f"make_avg_accumulator: unknown backend {backend!r}")
     seed_idx, _mw, n_lh, n_rh = subject_seed_and_mw()
-    return PackedProfileAccumulator(n_lh, n_rh, int(seed_idx.size),
-                                    int(num_sess))
+    return acc_cls(n_lh, n_rh, int(seed_idx.size), int(num_sess))
 
 
 def run_generate_profiles(
@@ -246,26 +255,23 @@ def run_generate_profiles(
     (:func:`~arealmshbm.generate_profiles.profiles_subject_gpu.generate_subject_profiles_gpu`:
     batched nvCOMP ingest → one zscore / sgemm / exact-select / pack
     per session → per-session D2H → .b2nd streamed out on a background
-    thread); there is nothing
-    for this runner to route. Two optional hooks chain the next
-    subgraphs in memory instead of re-reading the .b2nd:
+    thread); there is nothing for this runner to route.
+    ``backend='cpu'`` runs the stage pipeline (GZIP pool → numba leaf →
+    per-session streamed WRITE).
 
-    * ``avg_accumulator`` — a
-      :class:`~arealmshbm.avg_profiles.avg_profiles_gpu.PackedProfileAccumulator`
-      (:func:`make_avg_accumulator`). Every session's packed slab is
-      folded into it on device the moment it is packed, so
+    * ``avg_accumulator`` — the cohort sums from
+      :func:`make_avg_accumulator` for this backend. Every session's
+      packed slab is folded into them the moment it is packed (on the
+      CPU LEAF thread / on device), so
       ``run_avg_profiles(accumulator=...)`` has nothing left to read
-      and no subject's bytes are held past its .b2nd write. GPU-only:
-      the CPU ``avg_profiles`` reads the .b2nd files back.
-    * ``write_handles`` — when given, the single-subject case does
+      and no subject's bytes are held past its own sessions.
+    * ``write_handles`` (GPU) — when given, the single-subject case does
       NOT join its .b2nd write here: the pending write is appended and
       the caller must :func:`join_step1_writers` it, so the write
       overlaps the subgraphs that follow. Multi-subject cohorts always
       join per subject so pinned memory stays bounded (one recycled
-      block).
-
-    ``backend='cpu'`` keeps the stage pipeline (GZIP pool → numba leaf
-    → POST → ASSEM → WRITE); ``write_handles`` is ignored.
+      block). The CPU stage pipeline closes every file before it
+      returns and ignores it.
     """
     from arealmshbm.data_io.profile_io import profile_path
 
@@ -277,11 +283,7 @@ def run_generate_profiles(
 
     if backend not in _VALID_BACKENDS:
         raise ValueError(f"run_generate_profiles: unknown backend {backend!r}")
-    if avg_accumulator is not None and backend != "gpu":
-        raise ValueError(
-            "run_generate_profiles: avg_accumulator is GPU-only (the CPU "
-            "avg_profiles reads the .b2nd files back)."
-        )
+    on_packed = avg_accumulator.add if avg_accumulator is not None else None
 
     if backend == "gpu":
         return _run_generate_profiles_gpu_fused(
@@ -289,8 +291,7 @@ def run_generate_profiles(
             bold_paths=bold_paths, out_paths=out_paths,
             threshold=threshold,
             verbose=verbose, progress=progress,
-            on_packed=(avg_accumulator.add if avg_accumulator is not None
-                       else None),
+            on_packed=on_packed,
             write_handles=write_handles,
         )
 
@@ -298,9 +299,10 @@ def run_generate_profiles(
     from ._step1_stage_pipeline import Step1GenerateProfilesStagePipeline
 
     # ── Stage pipeline — step0-style by-phase coordinator ────────────
-    # GZIP (8-worker pool) → leaf (1 thread) → POST (1 thread, .T copy)
-    # → ASSEM (1 thread; submits writes to the 1-worker WRITE pool).
-    # Queue maxsize=2 caps each inter-stage buffer.
+    # GZIP (8-worker pool) → leaf (1 thread; packs each session and
+    # folds it into ``avg_accumulator``) → WRITE (1 thread; streams the
+    # chunk into the subject's .b2nd). Queue maxsize=2 caps the
+    # leaf → WRITE buffer.
     # The prefetcher decodes on the CPU (isal_zlib + 8 workers, the
     # saturation plateau for GIFTI gzip decode on the YS reference).
     with Step1BoldPrefetcher(n_workers=8) as prefetcher:
@@ -313,6 +315,7 @@ def run_generate_profiles(
             prefetcher=prefetcher,
             verbose=verbose,
             progress=progress,
+            on_packed=on_packed,
         )
         # Subjects complete in schedule order: one LEAF thread, one
         # write in flight.
@@ -448,23 +451,17 @@ def run_avg_profiles(
 
     Disk flow (default): discovers subjects ``1..num_sub`` under
     ``profiles_raw/`` (missing ids are skipped), reads their .b2nd back
-    and writes the .npy pair synchronously.
+    a few at a time and joins the .npy pair write before returning.
 
-    In-memory flow (``accumulator`` given; GPU only): the
-    :class:`~arealmshbm.avg_profiles.avg_profiles_gpu.PackedProfileAccumulator`
-    that ``run_generate_profiles(avg_accumulator=...)`` filled on device
-    is turned into the mean of exactly the subjects the leaf fed
-    (``num_sub`` is not consulted); the result carries the device fp32
-    means (``lh_avg_dev`` / ``rh_avg_dev``) for ``run_ini_params`` and
-    a ``writer`` handle for the background .npy pair that the caller
-    must join (:func:`join_step1_writers`).
+    In-memory flow (``accumulator`` given): the sums that
+    ``run_generate_profiles(avg_accumulator=...)`` filled are turned
+    into the mean of exactly the subjects the leaf fed (``num_sub`` is
+    not consulted); the result carries a ``writer`` handle for the
+    background .npy pair that the caller must join
+    (:func:`join_step1_writers`) and, on GPU, the device fp32 means
+    (``lh_avg_dev`` / ``rh_avg_dev``) for ``run_ini_params``.
     """
     if accumulator is not None:
-        if backend != "gpu":
-            raise ValueError(
-                "run_avg_profiles: the in-memory accumulator hand-off is "
-                "GPU-only; the CPU backend reads the .b2nd files back."
-            )
         # The accumulator checked the per-subject session order as it was
         # fed and its finalize refuses an incomplete subject; what is
         # left to pin here is that it counted sessions against THIS
@@ -475,12 +472,15 @@ def run_avg_profiles(
                 f"run_avg_profiles: the accumulator was built for "
                 f"num_sess={accumulator.num_sess} but num_sess={num_sess}."
             )
-        from arealmshbm.avg_profiles.avg_profiles_gpu import (
-            avg_profiles_from_accumulator,
-        )
-        return avg_profiles_from_accumulator(
-            accumulator, str(project_dir), save=True,
-        )
+        if backend == "gpu":
+            from arealmshbm.avg_profiles.avg_profiles_gpu import (
+                avg_profiles_from_accumulator as take_mean,
+            )
+        else:
+            from arealmshbm.avg_profiles.avg_profiles import (
+                avg_profiles_from_host_accumulator as take_mean,
+            )
+        return take_mean(accumulator, str(project_dir), save=True)
     from arealmshbm.avg_profiles import avg_profiles
     return avg_profiles(
         out_dir=str(project_dir),

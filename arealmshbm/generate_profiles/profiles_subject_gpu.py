@@ -17,9 +17,6 @@ a slower reader.
 
 Public API:
 
-    subject_seed_and_mw()
-        ``(seed_idx, mw_mask, n_lh, n_rh)`` on the joint ``lh|rh`` axis.
-
     compute_subject_profiles_gpu(sessions, ...) -> (packed_host, K)
         The fused compute: one zscore launch over all ``n_full``
         columns, one sgemm into the joint ``(K, n_full)`` array, an
@@ -84,35 +81,7 @@ from ._kernels_gpu import (
     threshold_top_fraction_exact_cupy,
     zscore_unit_norm_columns_zerovar_cupy,
 )
-from .profiles import N_SEED_VERTS, _read_censor_vector, _read_lines
-
-
-# ─────────────────────────────────────────────────────────────────────
-# Seed / medial-wall index construction
-# ─────────────────────────────────────────────────────────────────────
-def subject_seed_and_mw():
-    """``(seed_idx, mw_mask, n_lh, n_rh)`` of the mesh.
-
-    ``seed_idx`` is the ``(K,) int64`` **global** column index into the
-    joint ``lh|rh`` axis: the first ``N_SEED_VERTS``
-    vertices of each hemi whose ``MARS_label == 2``, with the rh block
-    offset by ``n_lh``. ``mw_mask`` is ``(n_lh + n_rh,) uint8``, 1 at
-    ``MARS_label == 1`` (medial wall).
-    """
-    from ..data_io.load_avg_mesh import load_avg_mesh
-
-    lh_mars = np.asarray(load_avg_mesh("lh", "inflated")
-                         ["MARS_label"]).ravel()
-    rh_mars = np.asarray(load_avg_mesh("rh", "inflated")
-                         ["MARS_label"]).ravel()
-    n_lh = int(lh_mars.shape[0])
-    n_rh = int(rh_mars.shape[0])
-    lh_seed = np.flatnonzero(lh_mars[:N_SEED_VERTS] == 2).astype(np.int64)
-    rh_seed = (np.flatnonzero(rh_mars[:N_SEED_VERTS] == 2).astype(np.int64)
-               + np.int64(n_lh))
-    seed_idx = np.concatenate([lh_seed, rh_seed])
-    mw = np.concatenate([(lh_mars == 1), (rh_mars == 1)]).astype(np.uint8)
-    return seed_idx, mw, n_lh, n_rh
+from .profiles import _read_censor_vector, _read_lines, subject_seed_and_mw
 
 
 # ─────────────────────────────────────────────────────────────────────

@@ -23,12 +23,13 @@ out-of-tree ICC scorer; there is no in-tree MATLAB-GT gate.)
 ```
 pipeline.Pipeline._run_step1_all_subjects()                    [arealmshbm/pipeline/driver.py]
 │   backend ∈ {'cpu', 'gpu'} dispatched at each leaf supercall.
+│   Both backends chain the subgraphs in memory (on device for gpu);
+│   the .npy / group.mat writes run on background threads, joined at
+│   the end (step1_runners.join_step1_writers); the spatial-mask
+│   write is synchronous.
 │   gpu: prewarm_step1_gpu() on a daemon thread (started before
-│        step 0 in the driver); subgraphs chained in memory / on
-│        device; .b2nd / .npy / group.mat writes on background
-│        threads, joined at the end (step1_runners.join_step1_writers;
-│        a multi-subject cohort's .b2nd writes are joined per
-│        subject); the spatial-mask write is synchronous.
+│        step 0 in the driver); the .b2nd writes on background
+│        threads too (a multi-subject cohort's joined per subject).
 │
 ├── resolve_group_labels(schaefer_resolution)                  data_io/annot_io.read_annot_labels (numpy-only .annot)
 │
@@ -53,8 +54,11 @@ pipeline.Pipeline._run_step1_all_subjects()                    [arealmshbm/pipel
 │   └── cpu: stage pipeline                                    pipeline/_step1_stage_pipeline.py
 │       ├── parallel BOLD reads (.func.gii, numba b64 + isal)  Step1BoldPrefetcher → data_io/gifti_io.read_surface_gifti
 │       ├── seed_select, zscore, MKL GEMM, nan_to_zero, sum    generate_profiles/_kernels.py (numba)
-│       ├── threshold_top_fraction (introselect), binarize     np.partition / numba
-│       └── per-subject .b2nd writer                           data_io/profile_io.write_subject_profile_tnd
+│       ├── exact k-th order statistic (radix histogram)       generate_profiles/_kernels.exact_kth_smallest (numba; 2 parallel passes, lh / rh read in place)
+│       ├── binarize + MW-zero + pack → (N, ⌈K/8⌉) uint8       generate_profiles/_kernels._binarize_mwzero_pack_kernel (numba)
+│       ├── on_packed(t, chunk): folded into the cohort sums    avg_profiles.HostPackedProfileAccumulator.add
+│       │   on the LEAF thread, as soon as it is packed          (numba _accum_packed_session_inplace_kernel)
+│       └── .b2nd streamed one chunk (= session) at a time     data_io/profile_io.SubjectProfileStreamWriter
 │
 ├── run_avg_profiles(…, accumulator)                            pipeline/step1_runners.py → avg_profiles
 │   ├── gpu: avg_profiles_from_accumulator                     avg_profiles/avg_profiles_gpu.py
@@ -64,7 +68,10 @@ pipeline.Pipeline._run_step1_all_subjects()                    [arealmshbm/pipel
 │   │   ├── one pinned D2H shared with the writer               AvgProfilesResult.lh_avg / rh_avg (host)
 │   │   └── .npy pair write on a background thread              AvgProfilesResult.writer.wait() joins
 │   │   returns lh_avg_dev / rh_avg_dev (device fp32) for subgraph 3
-│   └── cpu: per-subject .b2nd packed reads → numba accum → np.save
+│   └── cpu: avg_profiles_from_host_accumulator                avg_profiles/avg_profiles.py
+│       ├── sums already in host memory (no .b2nd re-read);     numba _scale_inplace_kernel
+│       │   scale in place
+│       └── .npy pair write on a background thread              AvgProfilesResult.writer.wait() joins
 │
 ├── run_ini_params(…, precomputed_{lh,rh}_avg_dev, save_async)  pipeline/step1_runners.py → ini_params
 │   ├── gpu: concat + fp64 widen ON DEVICE (no host round trip) ini_params/ini_params_gpu.py
@@ -140,8 +147,11 @@ arealmshbm/
 │
 ├── avg_profiles/                            # subgraph 2 — sum/divide across sub × sess
 │   ├── _kernels.py                          numba CPU: _accum_packed_session_inplace_kernel, _scale_inplace_kernel
-│   ├── avg_profiles.py                      CPU supercall + dispatch shim (returns AvgProfilesResult)
-│   └── avg_profiles_gpu.py                  GPU supercall: PackedProfileAccumulator (the leaf's
+│   ├── avg_profiles.py                      CPU: HostPackedProfileAccumulator (the stage pipeline's
+│   │                                        on_packed hook) + avg_profiles_from_host_accumulator;
+│   │                                        the accumulators' shared session-order bookkeeping; the
+│   │                                        disk-reading avg_profiles + dispatch shim
+│   └── avg_profiles_gpu.py                  GPU: PackedProfileAccumulator (the fused leaf's
 │                                            on_packed hook) + avg_profiles_from_accumulator; the
 │                                            disk-reading avg_profiles_gpu feeds the same accumulator
 │
@@ -165,8 +175,9 @@ arealmshbm/
 │
 └── data_io/
     ├── profile_io.py                        per-subject .b2nd writer/reader (blosc2 LZ4+bitshuffle,
-    │                                        clevel 5) — whole-subject and per-session streaming
-    │                                        writers; subgraph 1 writes, subgraph 2 reads.
+    │                                        clevel 5) — one per-session streaming writer;
+    │                                        subgraph 1 writes, step 2 reads (and the
+    │                                        disk-reading avg_profiles entry).
     ├── annot_io.py                           numpy-only FreeSurfer .annot label reader
     ├── _background_write.py                  join handle for off-thread artifact writes
     ├── gifti_bold_gpu.py                     batched nvCOMP whole-subject BOLD ingest
@@ -179,7 +190,7 @@ arealmshbm/
 | # | Subgraph | Inputs → Outputs |
 |---|---|---|
 | 1 | `generate_profiles/` | per-session BOLD `.func.gii` (lh, rh) → one per-subject `.b2nd` (T sessions stacked) |
-| 2 | `avg_profiles/` | per-subject `.b2nd` files → `{lh,rh}_avg_profile.npy` |
+| 2 | `avg_profiles/` | every packed session, folded in as subgraph 1 packs it (or the per-subject `.b2nd` files) → `{lh,rh}_avg_profile.npy` |
 | 3 | `ini_params/` | avg profile + group labels → `group.mat` (mtc, epsil, lambda, …) |
 | 4 | `radius_mask/` | group labels + mesh + radius → sparse `lh_boundary`, `rh_boundary` |
 | + | `cohort_writer.write_cohort_manifest` (always, end of step-1 phase) | cohort + step1 outputs → `cohort.json` (roster + per-subject paths; merged with prior runs) |
@@ -198,10 +209,12 @@ branch lazily imports the `<leaf>_gpu.py` sibling and tail-calls it
 (`radius_mask` keeps the mesh / aparc load and the `.mat` write in its
 own supercall and takes only the per-hemisphere body from
 `radius_mask_gpu.run_hemi_gpu`).
-Subgraph 2's in-memory GPU flow (the driver's GPU path, where
-subgraph 1 filled the accumulator) does not reach that branch:
+Subgraph 2's in-memory flow (the driver's path on both backends,
+where subgraph 1 filled the accumulator) does not reach that branch:
 `run_avg_profiles` hands the accumulator to
-`avg_profiles_from_accumulator` itself. Subgraph 1 dispatches in
+`avg_profiles_from_accumulator` (gpu) or
+`avg_profiles_from_host_accumulator` (cpu) itself. Subgraph 1
+dispatches in
 the runner instead: the two backends have different shapes (a
 per-session CPU leaf fed by the stage pipeline vs. one whole-subject
 GPU call), so `run_generate_profiles` calls
@@ -247,9 +260,12 @@ supercall):
   scales in place, does one pinned D2H shared with the background
   `.npy` writer, and hands the device means (`lh_avg_dev` /
   `rh_avg_dev`) to subgraph 3. The disk-reading `avg_profiles_gpu`
-  feeds the same accumulator from decoded `.b2nd` files for cohorts run
-  subgraph by subgraph, and clears the device fields so the pool can
-  reclaim them.
+  feeds the same accumulator from decoded `.b2nd` files (a few
+  subjects at a time) for cohorts run subgraph by subgraph, and clears
+  the device fields so the pool can reclaim them. The CPU backend does
+  the same on host: `HostPackedProfileAccumulator` is the stage
+  pipeline's `on_packed` hook, sharing the session-order and finalize
+  checks with the device class.
 * `ini_params_gpu`: device means → concat + fp64 widen on device →
   row-demean+L2 (RawKernel) → `groupsum_csr_cupy` (parcel CSR, rows
   summed in ascending order — bit-exact vs the numba kernel, no dense
@@ -345,8 +361,11 @@ step 1's wall includes it.
 CPU backend on the same data, cold single run: 13.9 s
 (generate_profiles 7.7, avg 0.30, ini 1.43, radius_mask 4.49). It
 picks up the kernel-only wins (mesh CSR from `vertexNbors`,
-`_mask_to_csc`, the numpy-only `.annot` reader) but keeps the
-disk-mediated flow.
+`_mask_to_csc`, the numpy-only `.annot` reader); it kept the
+disk-mediated flow until 2026-12-01, when `generate_profiles` +
+`avg_profiles` dropped to 2.4–2.7 s warm with the leaf-side pack, the
+parallel select and the average folded in by the leaf as on GPU
+(§ Wall, 2026-12-01).
 
 ## Wall
 
@@ -393,17 +412,21 @@ amortized, D2H + MW-zero ≈ 122 ms, vs only ~30 ms of actual GPU work.
 The GPU sits idle ~95 % of the time on the raw per-iter wall.
 
 The measurement below collapses this with a step0-style
-phase-pipeline: four stages, each on its own worker thread, with
-`queue.Queue(maxsize=2)` backpressure between them. The same
-coordinator is the CPU backend's; its LEAF stage runs the numba leaf,
-where the 2026-05 run had a per-session GPU leaf (the timings below):
+phase-pipeline: worker threads with `queue.Queue(maxsize=2)`
+backpressure between them. The same coordinator is the CPU backend's.
+The 2026-05 run (the timings below) had four stages — a per-session
+GPU leaf, a `(K, V) → (V, K)` fp32 transpose, a per-subject fp32
+`(T, N, D)` assembly and a whole-subject bitpack + LZ4 write, which
+gated at 295 ms / sess amortized. Since 2026-12-01 the numba leaf
+packs, so the pipeline is three stages and no subject is ever held:
 
 ```
-[GZIP pool] → qIN → [Stage LEAF] → qPOST → [Stage POST] → qASSEM → [Stage ASSEM] → [WRITE pool]
- 8 workers          1 thread              1 thread            1 thread          1 worker
- ~30 ms / sess      ~180 ms / sess        ~200 ms / sess      buffers 6 sess    295 ms / sess
-                    (2026-05: H2D +       (K,V)→(V,K) copy    per sub           bitpack + LZ4
-                     sgemm + D2H)
+[GZIP pool] → qIN → [Stage LEAF] → qWRITE → [Stage WRITE]
+ 8 workers          1 thread                1 thread
+                    corr + select +         one blosc2 chunk
+                    pack → (N, ⌈K/8⌉) u8    per session
+                    + on_packed fold
+                    (Mode B)
 ```
 
 * **`Step1BoldPrefetcher`** ([`_step1_bold_prefetcher.py`](../arealmshbm/pipeline/_step1_bold_prefetcher.py))
@@ -413,17 +436,36 @@ where the 2026-05 run had a per-session GPU leaf (the timings below):
   GIL on the per-darray decode, so the 240-session phase saturates the
   codec in parallel.
 * **`Step1GenerateProfilesStagePipeline`** ([`_step1_stage_pipeline.py`](../arealmshbm/pipeline/_step1_stage_pipeline.py))
-  — the CPU backend's coordinator: owns the leaf / POST / ASSEM worker
-  threads and the WRITE pool. The prime loop maintains the prefetcher's sliding
-  window from its own thread, throttled naturally by qIN's
-  backpressure.
+  — the CPU backend's coordinator: owns the leaf and WRITE threads;
+  WRITE keeps one `SubjectProfileStreamWriter` open per subject. The
+  prime loop maintains the prefetcher's sliding window from its own
+  thread, throttled naturally by qIN's backpressure.
 
-Steady-state per-(sub, sess) wall is `max(stage_walls)` instead of
-`sum` — the WRITE pool (LZ4 + bitpack) at 295 ms / sess amortized
-becomes the gating stage. All earlier work (gzip + GPU + `.T` copy
-+ assembly) overlaps inside that window.
+**2026-12-01, leaf-side pack + parallel select + in-leaf average.**
+On the CPU backend the post-threshold chain (fp32 0/1 → transpose →
+hold T sessions → fp32 `(T, N, D)` → binary scan → `packbits`, ~15–20
+GB of host memory traffic per subject) became one numba pass straight
+from the correlations to the packed chunk. The threshold select before
+it (`np.concatenate` of lh | rh, then a single-threaded
+`np.partition`: ~0.3–0.4 s per session and two 385 MB copies) became
+`exact_kth_smallest`, two parallel radix-histogram passes over lh and
+rh in place, ~25 ms; `np.partition` is its test oracle. The cohort
+average no longer decodes every subject's `.b2nd` into one list
+(72 MB per subject held at once, ∝ S): `HostPackedProfileAccumulator`
+is the stage pipeline's `on_packed` hook, as the device accumulator is
+the GPU leaf's, so `avg_profiles` is only the scale and the `.npy`
+write. Every subject's packed profile and the avg `.npy` pair are
+`np.array_equal` to merge-base 4fc520d (40-subject reference cohort).
+Bench subject (`testdata/step1_bench`,
+`generate_profiles` + `avg_profiles`, 3 alternating processes × 3 warm
+runs per arm): 6.45–7.18 s → 2.36–2.72 s, process peak working set
+6.09 → 1.68 GiB. Reference cohort, 40 subjects, one run per arm: 189.6 →
+90.6 s (`avg_profiles` 4.3 → 0.02 s), process peak 7.47 → 2.40 GiB.
+The peak no longer grows with the cohort: 2.39–2.40 GiB at S = 3, 10,
+20 and 40 — the BOLD prefetch window (~14 decoded sessions) plus the
+385 MB sums, which one 6-session subject leaves part-empty (1.68 GiB).
 
-Combined effect on the YS cohort:
+Combined effect on the YS cohort (2026-05):
 
 | Variant | `generate_profiles` wall | Speedup vs baseline |
 |---|---:|---:|
