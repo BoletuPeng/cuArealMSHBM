@@ -301,18 +301,18 @@ class Pipeline:
         step 1's group init: ``group.mat`` is step 2's initialisation
         and nothing else reads it.
 
-        GPU backend: the subgraphs are chained in memory / on device
-        (the profile leaf folds each packed session into
-        ``avg_accumulator`` as it packs it → ``lh_avg_dev``) and the
-        .b2nd, avg .npy and group.mat writes run on background threads
-        joined at the end (:func:`step1_runners.join_step1_writers`; a
-        multi-subject cohort joins each .b2nd write per subject). The
-        spatial-mask write is synchronous. On CPU the background
-        writer carries the group.mat write alone. Part of the
-        one-time GPU cost is prewarmed on a daemon thread that
-        :meth:`run` starts before the first step. No subject's packed bytes
-        outlive its .b2nd write: the average lives in two ``(V_h, D)``
-        fp32 device sums, whatever the cohort size.
+        Both backends chain the subgraphs in memory: the profile leaf
+        folds each packed session into ``avg_accumulator`` as it packs
+        it (host sums on CPU; device sums on GPU → ``lh_avg_dev``), and
+        the avg .npy and group.mat writes run on background threads
+        joined at the end (:func:`step1_runners.join_step1_writers`).
+        On GPU the .b2nd writes run on background threads too (a
+        multi-subject cohort joins each per subject); the CPU stage
+        pipeline closes each file itself. The spatial-mask write is
+        synchronous. Part of the one-time GPU cost is prewarmed on a
+        daemon thread that :meth:`run` starts before the first step. No
+        subject's packed bytes outlive its own sessions: the average
+        lives in two ``(V_h, D)`` fp32 sums, whatever the cohort size.
 
         Returns the ``(sub_id, .b2nd path)`` list the cohort writer
         records in ``cohort.json``.
@@ -339,11 +339,12 @@ class Pipeline:
         # Subgraph 1 — per-subject profile arrays → bitpacked .b2nd.
         # The stage pipeline emits per-subject ``step1`` state events
         # internally; the driver injects ``self._progress`` via the
-        # runner's keyword arg. On GPU subgraph 2's sums are built on
-        # device while the leaf packs, and the single-subject .b2nd
-        # write is joined at the end of the step.
-        avg_acc = (make_avg_accumulator(num_sess=len(sessions))
-                   if is_gpu and group_init else None)
+        # runner's keyword arg. Subgraph 2's sums are built while the
+        # leaf packs; on GPU the single-subject .b2nd write is joined
+        # at the end of the step.
+        avg_acc = (make_avg_accumulator(num_sess=len(sessions),
+                                        backend=backend)
+                   if group_init else None)
         write_handles: Optional[list] = [] if is_gpu else None
         profile_b2nd_paths = run_generate_profiles(
             project_dir=self.layout.project_dir,
@@ -366,7 +367,8 @@ class Pipeline:
         joined = False
         try:
             if group_init:
-                # Subgraph 2 — cohort-average across subjects/sessions.
+                # Subgraph 2 — cohort-average across subjects/sessions,
+                # the mean of the accumulator subgraph 1 filled.
                 # Returns both on-disk paths (cache) and in-memory
                 # ``lh_avg``/``rh_avg`` arrays, which subgraph 3
                 # consumes directly.

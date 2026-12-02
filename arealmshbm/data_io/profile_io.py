@@ -23,15 +23,10 @@ Public API
     profile_path(out_dir, sub) -> Path
         Canonical per-subject .b2nd path.
 
-    write_subject_profile_tnd(path, arr_tnd) -> Path
-        Pack ``arr_tnd`` (binary {0, 1} fp32 or uint8) into a bitpacked
-        .b2nd at ``path``.
-
     SubjectProfileStreamWriter(path, T=, N=, D_unpacked=)
-        Incremental variant of the pre-packed branch of the above: one
-        ``write_session(t, slab)`` per session, ``close()`` at the end.
-        Same payload, same chunk/block grid, same cparams and vlmeta —
-        indistinguishable to the readers.
+        The writer: one ``write_session(t, slab)`` per session (an
+        already-packed ``(N, ⌈D/8⌉)`` uint8 chunk), ``close()`` at the
+        end. Both step-1 backends write through it.
 
     open_subject_profile_packed_tnd(path)
         Lazy packed-bytes handle: ``arr[t] -> (N, ⌈D/8⌉) uint8`` (zero
@@ -120,113 +115,24 @@ def profile_path(out_dir: str | Path, sub: str | int) -> Path:
 
 
 # ─────────────────────────────────────────────────────────────────────
-# Writer
-# ─────────────────────────────────────────────────────────────────────
-def write_subject_profile_tnd(
-    path: str | Path,
-    arr_tnd: np.ndarray,
-) -> Path:
-    """Write a per-subject ``(T, N, D)`` binary profile as bitpacked .b2nd.
-
-    ``arr_tnd`` is ``(T, N, D)``, dtype fp32 or uint8, C-contiguous, every
-    value in {0, 1} (scanned on fp32 input — a non-binary cell would
-    silently become 1 under astype(uint8)+packbits, so it is caught
-    here). The writer packs with ``np.packbits(axis=-1,
-    bitorder='little')`` before handing the bytes to blosc2 and records
-    ``D`` in the vlmeta. This is the CPU stage pipeline's writer; the GPU
-    leaf packs on device and streams its slabs through
-    :class:`SubjectProfileStreamWriter` instead.
-
-    Per-chunk size is fixed at ``(1, N, ceil(D/8))`` so ``arr[t]``
-    triggers a single chunk decode.
-    """
-    arr = np.asarray(arr_tnd)
-    if arr.ndim != 3:
-        raise ValueError(
-            f"write_subject_profile_tnd: arr must be 3-D (T, N, D); "
-            f"got shape {arr.shape}"
-        )
-    if not arr.flags.c_contiguous:
-        raise ValueError(
-            "write_subject_profile_tnd: arr must be C-contiguous "
-            "(call np.ascontiguousarray on the caller side)"
-        )
-
-    T, N, D = arr.shape
-    if arr.dtype == np.float32:
-        bad_mask = np.logical_and(arr != 0.0, arr != 1.0)
-        if bad_mask.any():
-            n_bad = int(bad_mask.sum())
-            t_bad, _, _ = np.nonzero(bad_mask)
-            t0 = int(t_bad[0])
-            sample = float(arr[bad_mask][:1].item())
-            raise ValueError(
-                f"write_subject_profile_tnd: {n_bad} non-binary cell(s) "
-                f"across {T} sessions (first hit in session {t0}, "
-                f"e.g. value {sample}). The bitpacked .b2nd format only "
-                f"accepts step1's threshold+binarize output."
-            )
-        arr_u8 = arr.astype(np.uint8, copy=False)
-    elif arr.dtype == np.uint8:
-        arr_u8 = arr
-    else:
-        raise ValueError(
-            f"write_subject_profile_tnd: dtype must be float32 (binary) "
-            f"or uint8 (got {arr.dtype})"
-        )
-
-    # numpy.packbits with bitorder='little' packs LSB-first along the
-    # specified axis. Cell d -> bit (d & 7) of byte (d >> 3). Padding
-    # bits (d >= D within the last byte) are zero.
-    packed = np.ascontiguousarray(
-        np.packbits(arr_u8, axis=-1, bitorder="little")
-    )
-
-    T_p, N_p, D_bytes = packed.shape
-    assert (T_p, N_p) == (T, N)
-    assert D_bytes == (D + 7) // 8
-
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    if p.exists():
-        p.unlink()
-
-    cparams = _cparams()
-    a = _blosc2().asarray(
-        packed,
-        chunks=(1, N, D_bytes),
-        urlpath=str(p),
-        mode="w",
-        cparams=cparams,
-    )
-    a.schunk.vlmeta[_VLMETA_FORMAT_KEY] = _VLMETA_FORMAT_VAL
-    a.schunk.vlmeta[_VLMETA_D_UNPACKED_KEY] = int(D)
-    a.schunk.vlmeta[_VLMETA_BITORDER_KEY] = _VLMETA_BITORDER_VAL
-    del a
-    return p
-
-
-# ─────────────────────────────────────────────────────────────────────
-# Streaming (per-session) writer
+# Writer (one session at a time)
 # ─────────────────────────────────────────────────────────────────────
 class SubjectProfileStreamWriter:
     """Write a bitpacked profile .b2nd one **session** at a time.
 
-    The on-disk chunk shape has always been ``(1, N, ceil(D/8))`` — one
-    chunk per session — so nothing forces the writer to hold the whole
-    subject. ``write_session(t, slab)`` compresses exactly chunk ``t``,
-    so a producer that finishes session ``t`` while still computing
+    The on-disk chunk shape is ``(1, N, ceil(D/8))`` — one chunk per
+    session — so the writer never holds the whole subject.
+    ``write_session(t, slab)`` compresses exactly chunk ``t``, so a
+    producer that finishes session ``t`` while still computing
     ``t + 1`` overlaps the compression with its own work instead of
-    paying for the whole subject after the last session.
-
-    The result carries the same payload, the same chunk/block grid, the
-    same cparams and the same three vlmeta keys as the one-shot
-    ``write_subject_profile_tnd`` — the readers cannot tell the two
-    apart. This is the packed writer: slabs are stored verbatim.
+    paying for the whole subject after the last session. Slabs arrive
+    packed and are stored verbatim; the frame is created on the
+    ``(1, N, ceil(D/8))`` chunk grid with the auto-computed blocks,
+    LZ4-5 + bitshuffle and the three vlmeta keys.
 
     Sessions may arrive in any order — the b2nd chunk index IS the
-    session index, not an append counter — but the production caller
-    writes ``0 .. T-1`` in order.
+    session index, not an append counter — but the production callers
+    write ``0 .. T-1`` in order.
 
     ``format_version`` is stamped by :meth:`close`, after the last
     session chunk, and it is the key :func:`_open_and_verify` gates on.
@@ -277,10 +183,9 @@ class SubjectProfileStreamWriter:
         self.path = p
 
         b2 = _blosc2()
-        # ``empty`` lays the frame out on the same chunk grid the
-        # one-shot writer's ``asarray`` picks, and ``blocks`` is
-        # auto-computed from ``chunks`` + itemsize, so it matches too.
-        # The chunks it pre-creates are placeholders that
+        # ``empty`` lays the frame out one chunk per session, with
+        # ``blocks`` auto-computed from ``chunks`` + itemsize. The
+        # chunks it pre-creates are placeholders that
         # ``arr[t] = slab`` replaces one at a time — no whole-file
         # rewrite.
         self._arr = b2.empty(

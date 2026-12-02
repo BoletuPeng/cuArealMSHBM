@@ -111,7 +111,7 @@ def test_threshold_wrapper_matches_the_host_rank_arithmetic():
     a = rng.standard_normal((37, 211)).astype(np.float32)
     for frac in (0.1, 0.05, 0.5, 1.0, 1e-6):
         got = threshold_top_fraction_exact_cupy(cp.asarray(a), frac)
-        want = float(_threshold_top_fraction(a, frac))
+        want = float(_threshold_top_fraction((a,), frac))
         assert got == want, frac
 
 

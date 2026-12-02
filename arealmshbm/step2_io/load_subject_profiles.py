@@ -43,10 +43,10 @@ def _widen_normalize_bitpacked_to_f32_NTD_kernel(
 
         cell index d  <->  bit (d & 7) of byte (d >> 3)
 
-    Padding bits (d >= D within the last byte) MUST be zero — the
-    bit-packed .b2nd writer (``write_subject_profile_tnd``) guarantees
-    this via numpy.packbits zero-pad of the trailing input cells
-    before packing.
+    Padding bits (d >= D within the last byte) MUST be zero — both
+    step-1 pack kernels (``_binarize_mwzero_pack_kernel`` /
+    ``binarize_mwzero_pack_cupy``) start every byte at zero and set
+    bits for ``d < D`` only.
 
     fp32 round-off contract — bit-identical to a hypothetical
     "unpack to fp32 + 3-pass per-row demean + L2-norm" reference

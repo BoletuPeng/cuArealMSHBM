@@ -1,31 +1,34 @@
-"""test_step1_runners_gpu_flow.py — the GPU in-memory step-1 chain
-through ``step1_runners`` on a tiny synthetic cohort.
+"""test_step1_runners_flow.py — the in-memory step-1 chain through
+``step1_runners`` on a tiny synthetic cohort, on both backends.
 
 Pins the runner-level contract the driver relies on:
 
-  * ``run_generate_profiles(backend='gpu', avg_accumulator=…,
-    write_handles=…)`` returns one .b2nd path per subject, folds every
-    session into the accumulator on device and — single subject —
-    defers the .b2nd join to ``join_step1_writers``.
-  * The average built on device while the leaf packed equals the
-    disk-mediated ``avg_profiles`` that re-reads the .b2nd files.
+  * ``run_generate_profiles(avg_accumulator=…)`` returns one .b2nd
+    path per subject and folds every session into the accumulator
+    (host sums on CPU, device sums on GPU); on GPU, a single subject
+    defers its .b2nd join to ``join_step1_writers``.
+  * The average built while the leaf packed equals the disk-reading
+    ``avg_profiles`` that re-reads the .b2nd files.
   * ``run_avg_profiles(accumulator=…)`` and
     ``run_ini_params(precomputed_*_avg_dev=…, save_async=True)``
-    produce the same artifacts as the disk-mediated path, and
+    produce the same artifacts as the disk-reading path, and
     ``join_step1_writers`` leaves every file on disk.
-  * The multi-subject case joins per subject (no pending handles).
+  * The multi-subject GPU case joins per subject (no pending handles).
+  * ``make_avg_accumulator`` builds the backend's accumulator, sized
+    for the mesh.
   * ``verbose=True`` prints one line per subject on the fused path.
 
 Synthetic GIFTI generation is the same minimal writer the prefetcher
 tests use. The end-to-end tests carry ``_needs_gpu`` (cupy + nvcomp +
-staged fsaverage6 bundles); the argument-level contracts below them
-run everywhere off stubs.
+staged fsaverage6 bundles) or ``_needs_mesh`` (the bundles alone); the
+argument-level contracts below them run everywhere off stubs.
 
 Written by Boletu Peng <zesheng.peng.21@ucl.ac.uk>
 """
 from __future__ import annotations
 
 import base64
+import importlib
 import sys
 import types
 import zlib
@@ -98,16 +101,8 @@ def _nvcomp_installed() -> bool:
         return False
 
 
-def _gpu_skip_reason() -> str:
-    """Empty when the end-to-end tests can run. Only the nvCOMP
-    *package* is probed: an installed binding that fails to load must
-    fail these tests, not skip them."""
-    try:
-        import cupy  # noqa: F401
-    except ImportError as e:
-        return f"cupy unavailable ({e})"
-    if not _nvcomp_installed():
-        return "nvidia-nvcomp-cu12 not installed"
+def _mesh_skip_reason() -> str:
+    """Empty when the fsaverage6 bundles load."""
     try:
         from arealmshbm.data_io.load_avg_mesh import load_avg_mesh
         load_avg_mesh("lh", "inflated")
@@ -117,6 +112,21 @@ def _gpu_skip_reason() -> str:
     return ""
 
 
+def _gpu_skip_reason() -> str:
+    """Empty when the GPU end-to-end tests can run. Only the nvCOMP
+    *package* is probed: an installed binding that fails to load must
+    fail these tests, not skip them."""
+    try:
+        import cupy  # noqa: F401
+    except ImportError as e:
+        return f"cupy unavailable ({e})"
+    if not _nvcomp_installed():
+        return "nvidia-nvcomp-cu12 not installed"
+    return _mesh_skip_reason()
+
+
+_MESH_SKIP = _mesh_skip_reason()
+_needs_mesh = pytest.mark.skipif(bool(_MESH_SKIP), reason=_MESH_SKIP)
 _GPU_SKIP = _gpu_skip_reason()
 _needs_gpu = pytest.mark.skipif(bool(_GPU_SKIP), reason=_GPU_SKIP)
 
@@ -126,7 +136,7 @@ def test_single_subject_in_memory_chain_matches_disk(tmp_path, monkeypatch):
     subjects, sessions = ["1"], ["1", "2"]
     proj = _stage_project(tmp_path, subjects, sessions)
 
-    acc = make_avg_accumulator(num_sess=len(sessions))
+    acc = make_avg_accumulator(num_sess=len(sessions), backend="gpu")
     handles: list = []
     paths = run_generate_profiles(
         project_dir=proj, subjects=subjects, sessions=sessions,
@@ -204,7 +214,7 @@ def test_single_subject_in_memory_chain_matches_disk(tmp_path, monkeypatch):
 def test_multi_subject_joins_per_subject(tmp_path):
     subjects, sessions = ["1", "2"], ["1"]
     proj = _stage_project(tmp_path, subjects, sessions, T=4)
-    acc = make_avg_accumulator(num_sess=len(sessions))
+    acc = make_avg_accumulator(num_sess=len(sessions), backend="gpu")
     handles: list = []
     paths = run_generate_profiles(
         project_dir=proj, subjects=subjects, sessions=sessions,
@@ -236,6 +246,60 @@ def test_multi_subject_joins_per_subject(tmp_path):
     assert np.array_equal(avg_mem.rh_avg, avg_disk.rh_avg)
 
 
+@_needs_mesh
+def test_cpu_chain_folds_every_session_in_memory(tmp_path):
+    """The CPU stage pipeline feeds the host accumulator as it packs;
+    its mean equals the disk-reading average of the .b2nd files it
+    wrote, and the result's background write joins like the GPU one."""
+    subjects, sessions = ["1", "2"], ["1", "2"]
+    proj = _stage_project(tmp_path, subjects, sessions)
+    acc = make_avg_accumulator(num_sess=len(sessions), backend="cpu")
+    paths = run_generate_profiles(
+        project_dir=proj, subjects=subjects, sessions=sessions,
+        threshold=0.1, backend="cpu", verbose=False,
+        avg_accumulator=acc,
+    )
+    assert [p[0] for p in paths] == subjects
+    assert acc.n_pairs == len(subjects) * len(sessions)
+    for _sub_id, p in paths:
+        on_disk, D = read_subject_profile_packed_tnd(p)
+        assert D == acc.D
+        assert on_disk.shape == (len(sessions), acc.V_lh + acc.V_rh,
+                                 acc.D_bytes)
+
+    avg_mem = run_avg_profiles(
+        project_dir=proj, num_sub=len(subjects), num_sess=len(sessions),
+        backend="cpu", verbose=False, accumulator=acc,
+    )
+    assert avg_mem.lh_avg is acc.lh and avg_mem.writer is not None
+    assert avg_mem.lh_avg_dev is None
+    join_step1_writers(None, avg_mem, None)
+    assert np.array_equal(np.load(avg_mem.lh_path), avg_mem.lh_avg)
+
+    avg_disk = run_avg_profiles(
+        project_dir=proj, num_sub=len(subjects), num_sess=len(sessions),
+        backend="cpu", verbose=False,
+    )
+    assert np.array_equal(avg_mem.lh_avg, avg_disk.lh_avg)
+    assert np.array_equal(avg_mem.rh_avg, avg_disk.rh_avg)
+
+
+@_needs_mesh
+def test_make_avg_accumulator_builds_the_backends_sums():
+    from arealmshbm.avg_profiles.avg_profiles import (
+        HostPackedProfileAccumulator,
+    )
+    from arealmshbm.generate_profiles.profiles import subject_seed_and_mw
+
+    seed_idx, _mw, n_lh, n_rh = subject_seed_and_mw()
+    acc = make_avg_accumulator(num_sess=3, backend="cpu")
+    assert isinstance(acc, HostPackedProfileAccumulator)
+    assert (acc.V_lh, acc.V_rh, acc.D, acc.num_sess) == (
+        n_lh, n_rh, seed_idx.size, 3)
+    with pytest.raises(ValueError, match="unknown backend 'tpu'"):
+        make_avg_accumulator(num_sess=3, backend="tpu")
+
+
 class _FakeAccumulator:
     def __init__(self, num_sess: int) -> None:
         self.num_sess = num_sess
@@ -245,60 +309,47 @@ class _FakeAccumulator:
         self.n_pairs += 1
 
 
-def test_cpu_backend_rejects_the_accumulator_handoff(tmp_path):
-    """The CPU avg leaf reads the .b2nd files back; it has no in-memory
-    entry point, and the CPU profile stage cannot feed one."""
-    with pytest.raises(ValueError, match="GPU-only"):
-        run_avg_profiles(
-            project_dir=tmp_path, num_sub=1, num_sess=1,
-            backend="cpu",
-            accumulator=_FakeAccumulator(1),
-        )
-    lists = tmp_path / "data_list" / "fMRI_list"
-    lists.mkdir(parents=True)
-    (lists / "lh_sub1_sess1.txt").write_text("lh.func.gii\n")
-    (lists / "rh_sub1_sess1.txt").write_text("rh.func.gii\n")
-    with pytest.raises(ValueError, match="GPU-only"):
-        run_generate_profiles(
-            project_dir=tmp_path, subjects=["1"], sessions=["1"],
-            threshold=0.1, backend="cpu",
-            avg_accumulator=_FakeAccumulator(1),
-        )
+def _stub_take_mean(monkeypatch, backend: str, calls: list):
+    """Replace the backend's finalize so the accumulator branch's
+    argument checks run without a device or a mesh."""
+    take_mean = lambda *a, **k: calls.append((a, k)) or "avg"   # noqa: E731
+    if backend == "gpu":
+        mod = types.ModuleType("arealmshbm.avg_profiles.avg_profiles_gpu")
+        mod.avg_profiles_from_accumulator = take_mean
+        monkeypatch.setitem(
+            sys.modules, "arealmshbm.avg_profiles.avg_profiles_gpu", mod)
+    else:
+        # ``import ... as`` would bind the package's re-exported
+        # ``avg_profiles`` function, not the module.
+        avg_mod = importlib.import_module(
+            "arealmshbm.avg_profiles.avg_profiles")
+        monkeypatch.setattr(
+            avg_mod, "avg_profiles_from_host_accumulator", take_mean)
 
 
-def _stub_accumulator_avg(monkeypatch, calls: list):
-    """Replace the GPU avg leaf so the accumulator branch's argument
-    checks can run without a device."""
-    mod = types.ModuleType("arealmshbm.avg_profiles.avg_profiles_gpu")
-    mod.avg_profiles_from_accumulator = (
-        lambda *a, **k: calls.append((a, k)) or "avg"
-    )
-    monkeypatch.setitem(
-        sys.modules, "arealmshbm.avg_profiles.avg_profiles_gpu", mod)
-
-
+@pytest.mark.parametrize("backend", ["cpu", "gpu"])
 def test_accumulator_handoff_rejects_a_num_sess_mismatch(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, backend):
     """The disk branch checks ``T == num_sess`` on every .b2nd; the
     accumulator counted each subject's sessions against its own
     ``num_sess``, which must be this cohort's. ``num_sub`` is the disk
     branch's discovery bound and is not consulted."""
     calls: list = []
-    _stub_accumulator_avg(monkeypatch, calls)
+    _stub_take_mean(monkeypatch, backend, calls)
     acc = _FakeAccumulator(2)
 
     with pytest.raises(ValueError,
                        match=r"built for num_sess=2 but num_sess=6"):
         run_avg_profiles(
             project_dir=tmp_path, num_sub=1, num_sess=6,
-            backend="gpu",
+            backend=backend,
             accumulator=acc,
         )
     assert calls == [], "the leaf must not be reached"
 
     assert run_avg_profiles(
         project_dir=tmp_path, num_sub=7, num_sess=2,
-        backend="gpu",
+        backend=backend,
         accumulator=acc,
     ) == "avg"
     assert len(calls) == 1 and calls[0][0][0] is acc

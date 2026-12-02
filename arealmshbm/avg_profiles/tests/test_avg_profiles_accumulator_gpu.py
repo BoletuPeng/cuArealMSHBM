@@ -48,18 +48,16 @@ from arealmshbm.avg_profiles._kernels import (
     _accum_packed_session_inplace_kernel, _scale_inplace_kernel,
 )
 from arealmshbm.avg_profiles.avg_profiles import (
-    AvgProfilesResult, avg_profiles,
+    AvgProfilesResult, _hemi_vert_counts, avg_profiles,
 )
 from arealmshbm.avg_profiles.avg_profiles_gpu import (
     PackedProfileAccumulator,
     _accum_packed_session_device,
-    _hemi_vert_counts,
     _pinned_host_buffer,
     avg_profiles_from_accumulator,
 )
-from arealmshbm.data_io.profile_io import (
-    profile_path, write_subject_profile_tnd,
-)
+from arealmshbm.data_io.profile_io import profile_path
+from arealmshbm.data_io.tests._profile_fixture import write_binary_profile
 
 
 def _mesh_or_skip():
@@ -190,8 +188,16 @@ def test_accumulator_add_validation():
     acc = PackedProfileAccumulator(V_lh, V_rh, D, 2)
     assert acc.D_bytes == 2
     good = cp.zeros((N, 2), dtype=cp.uint8)
-    with pytest.raises(ValueError, match="must be a cupy ndarray"):
+    # The other backend's slab is refused by name, both ways round.
+    with pytest.raises(ValueError,
+                       match="must be a cupy ndarray; got numpy.ndarray"):
         acc.add(0, np.zeros((N, 2), np.uint8))
+    from arealmshbm.avg_profiles.avg_profiles import (
+        HostPackedProfileAccumulator,
+    )
+    with pytest.raises(ValueError,
+                       match="must be a numpy ndarray; got cupy.ndarray"):
+        HostPackedProfileAccumulator(V_lh, V_rh, D, 2).add(0, good)
     with pytest.raises(ValueError, match="slab shape"):
         acc.add(0, cp.zeros((N + 1, 2), cp.uint8))
     with pytest.raises(ValueError, match="D_bytes"):
@@ -308,7 +314,7 @@ def test_disk_reading_gpu_supercall_matches_the_accumulator(tmp_path):
     subs = []
     for s in (1, 2):
         bits, packed = _random_packed(rng, T, N, D)
-        write_subject_profile_tnd(
+        write_binary_profile(
             profile_path(tmp_path, str(s)), bits)
         subs.append(packed)
     ref_lh, ref_rh = _cpu_reference(subs, D, V_lh, V_rh)

@@ -1,23 +1,18 @@
-"""test_profile_io_writers.py — the two .b2nd profile writers.
+"""test_profile_io_writers.py — the .b2nd profile writer and readers.
 
-  * **Codec** — the one-shot writer's LZ4-5 + BITSHUFFLE pipeline, and
-    that the readers open a frame written with any other codec (a
-    blosc2 frame self-describes its pipeline, which is why a codec
-    change needs no ``format_version`` bump).
-  * **Streaming writer equivalence** — ``SubjectProfileStreamWriter``
-    (one chunk per session, so a producer can overlap the compression
-    with the next session's compute) produces a file the readers cannot
-    tell from the one-shot writer's: same payload, same chunk/block
-    grid, same cparams, same vlmeta. Plus its own failure modes — a
-    session never written, an aborted subject, a bad slab, and a file
-    whose ``close()`` never ran.
+  * **Codec** — the writer's LZ4-5 + BITSHUFFLE pipeline, and that the
+    readers open a frame written with any other codec (a blosc2 frame
+    self-describes its pipeline, which is why a codec change needs no
+    ``format_version`` bump).
+  * **Streaming writer** — ``SubjectProfileStreamWriter`` (one chunk
+    per session, so a producer can overlap the compression with the
+    next session's compute): the payload round-trips through both
+    readers on a one-session chunk grid with the three vlmeta keys.
+    Plus its failure modes — a session never written, an aborted
+    subject, a bad slab, and a file whose ``close()`` never ran.
   * **Into-buffer reader** — ``decode_subject_profile_packed_into``
     fills a caller-owned buffer with the bytes the full load returns
     and refuses a buffer blosc2 could not fill safely.
-
-The one-shot writer takes unpacked binary ``(T, N, D)`` only. The
-unpacked path's own contract is exercised by ``step2_io`` through the
-public writer entry.
 
 Written by Boletu Peng <zesheng.peng.21@ucl.ac.uk>
 """
@@ -33,7 +28,6 @@ from arealmshbm.data_io.profile_io import (
     decode_subject_profile_packed_into,
     open_subject_profile_packed_tnd,
     read_subject_profile_packed_tnd,
-    write_subject_profile_tnd,
 )
 
 
@@ -48,12 +42,11 @@ def _packed(T: int, N: int, D: int, seed: int = 0) -> np.ndarray:
     return np.ascontiguousarray(np.packbits(arr, axis=-1, bitorder="little"))
 
 
-def _unpacked(pk: np.ndarray, D: int) -> np.ndarray:
-    """The ``(T, N, D)`` binary fp32 array behind packed ``pk`` -- what
-    the one-shot writer takes."""
-    return np.ascontiguousarray(
-        np.unpackbits(pk, axis=-1, bitorder="little")[..., :D]
-        .astype(np.float32))
+def _write(p: Path, pk: np.ndarray, D: int) -> None:
+    T, N, _ = pk.shape
+    with SubjectProfileStreamWriter(p, T=T, N=N, D_unpacked=D) as w:
+        for t in range(T):
+            w.write_session(t, pk[t])
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -73,7 +66,7 @@ def test_writer_uses_lz4_level5_bitshuffle(tmp_path: Path) -> None:
 
     pk = _packed(3, 40, 19, seed=5)
     p = tmp_path / "lz4.b2nd"
-    write_subject_profile_tnd(p, _unpacked(pk, 19))
+    _write(p, pk, 19)
     on_disk = blosc2.open(str(p), mode="r")
     try:
         assert on_disk.schunk.cparams.codec == blosc2.Codec.LZ4
@@ -114,18 +107,16 @@ def test_reader_opens_a_profile_written_with_another_codec(
 # ─────────────────────────────────────────────────────────────────────
 # Streaming (per-session) writer
 # ─────────────────────────────────────────────────────────────────────
-def test_stream_writer_matches_the_one_shot_writer(tmp_path: Path) -> None:
-    """The whole point: a file assembled a session at a time must be
-    indistinguishable to the readers from one written in a single call
-    — same payload, same chunk/block grid, same cparams, same vlmeta."""
+def test_stream_writer_round_trip_and_frame_layout(tmp_path: Path) -> None:
+    """A file assembled a session at a time reads back byte-for-byte,
+    one chunk per session, with the three vlmeta keys the readers
+    gate on."""
     import blosc2
 
     T, N, D = 5, 41, 19          # D % 8 != 0 to carry padding bits
     pk = _packed(T, N, D, seed=11)
 
-    p_one = tmp_path / "one_shot.b2nd"
     p_str = tmp_path / "nested" / "streamed.b2nd"
-    write_subject_profile_tnd(p_one, _unpacked(pk, D))
     w = SubjectProfileStreamWriter(p_str, T=T, N=N, D_unpacked=D)
     assert w.written == set()
     for t in range(T):
@@ -134,24 +125,23 @@ def test_stream_writer_matches_the_one_shot_writer(tmp_path: Path) -> None:
     assert w.close() == p_str
     w.close()                     # idempotent
 
-    a, Da = read_subject_profile_packed_tnd(p_one)
     b, Db = read_subject_profile_packed_tnd(p_str)
-    assert Da == Db == D
-    assert a.shape == b.shape == (T, N, (D + 7) // 8)
-    assert np.array_equal(a, b)
+    assert Db == D
+    assert b.shape == (T, N, (D + 7) // 8)
     assert np.array_equal(b, pk)
 
-    h_one = blosc2.open(str(p_one), mode="r")
     h_str = blosc2.open(str(p_str), mode="r")
     try:
-        assert h_str.chunks == h_one.chunks == (1, N, (D + 7) // 8)
-        assert h_str.blocks == h_one.blocks
-        assert h_str.schunk.cparams.codec == h_one.schunk.cparams.codec
-        assert h_str.schunk.cparams.clevel == h_one.schunk.cparams.clevel
-        assert (h_str.schunk.vlmeta.getall()
-                == h_one.schunk.vlmeta.getall())
+        assert h_str.chunks == (1, N, (D + 7) // 8)
+        assert h_str.schunk.cparams.codec == blosc2.Codec.LZ4
+        assert h_str.schunk.cparams.clevel == 5
+        assert h_str.schunk.vlmeta.getall() == {
+            "format_version": "bitpacked_uint8_v1",
+            "D_unpacked": D,
+            "bit_order": "little",
+        }
     finally:
-        del h_one, h_str
+        del h_str
 
     # ... and the lazy reader still decodes one chunk at a time.
     lazy = open_subject_profile_packed_tnd(p_str)
@@ -213,9 +203,9 @@ def test_a_file_whose_close_never_ran_is_rejected(tmp_path: Path) -> None:
 
 def test_stream_writer_context_manager_aborts_on_an_exception(
         tmp_path: Path) -> None:
-    """A producer that dies mid-subject must leave no half-profile —
-    the one-shot writer never gets as far as creating a file, so this
-    one has to clean up after itself."""
+    """A producer that dies mid-subject must leave no half-profile:
+    the frame exists from the first session on, so the writer has to
+    clean up after itself."""
     T, N, D = 3, 9, 13
     pk = _packed(T, N, D, seed=14)
     p = tmp_path / "aborted.b2nd"
@@ -268,7 +258,7 @@ def test_decode_into_matches_the_full_load_and_rejects_a_wrong_buffer(
     T, N, D = 3, 64, 21
     pk = _packed(T, N, D, seed=11)
     p = tmp_path / "s.b2nd"
-    write_subject_profile_tnd(p, _unpacked(pk, D))
+    _write(p, pk, D)
     ref, D_ref = read_subject_profile_packed_tnd(p)
     assert D_ref == D and np.array_equal(ref, pk)
 

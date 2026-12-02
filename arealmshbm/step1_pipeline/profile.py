@@ -140,10 +140,12 @@ def _run_once(out: Path, args) -> Dict[str, float]:
 
     t_total = time.perf_counter()
 
-    # The avg sums are built on device while the leaf packs, so the
-    # accumulator only exists when both subgraphs run this call.
-    avg_acc = (make_avg_accumulator(num_sess=len(args.sessions))
-               if (is_gpu and run_avg and run_gen) else None)
+    # The avg sums are built while the leaf packs, so the accumulator
+    # only exists when both subgraphs run this call; ``avg_profiles``
+    # alone reads the .b2nd files back.
+    avg_acc = (make_avg_accumulator(num_sess=len(args.sessions),
+                                    backend=args.backend)
+               if (run_avg and run_gen) else None)
     write_handles: Optional[list] = [] if is_gpu else None
     if run_gen:
         t = time.perf_counter()

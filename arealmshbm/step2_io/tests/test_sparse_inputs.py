@@ -24,7 +24,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from arealmshbm.data_io.profile_io import profile_path, write_subject_profile_tnd
+from arealmshbm.data_io.profile_io import profile_path
+from arealmshbm.data_io.tests._profile_fixture import write_binary_profile
 from arealmshbm.step2_init.boundary_mask import build_step2_boundary_mask
 from arealmshbm.step2_io import load_step2_sparse_inputs
 from arealmshbm.step2_io.tests._layout_oracle import (
@@ -100,8 +101,8 @@ def test_a_second_subject_with_another_D_unpacked_raises(
     raw2 = (rng.random((T, N, 12)) < 0.4).astype(np.float32)
     raw2[:, refs["mw"], :] = 0.0
     raw2[:, refs["n_h"] + refs["mw"], :] = 0.0
-    write_subject_profile_tnd(profile_path(tmp_path, "2"),
-                              np.ascontiguousarray(raw2))
+    write_binary_profile(profile_path(tmp_path, "2"),
+                         np.ascontiguousarray(raw2))
     assert (11 + 7) // 8 == (12 + 7) // 8      # the shapes really do agree
 
     # Only subject 1 is read at load time; the reader checks subject 2.
@@ -121,8 +122,8 @@ def test_a_second_subject_with_fewer_sessions_raises(tmp_path: Path) -> None:
     raw2 = (rng.random((1, refs["N"], refs["D"])) < 0.4).astype(np.float32)
     raw2[:, refs["mw"], :] = 0.0
     raw2[:, refs["n_h"] + refs["mw"], :] = 0.0
-    write_subject_profile_tnd(profile_path(tmp_path, "2"),
-                              np.ascontiguousarray(raw2))
+    write_binary_profile(profile_path(tmp_path, "2"),
+                         np.ascontiguousarray(raw2))
 
     inp = load_project(cfg, refs)
     out = np.empty((inp.T, inp.N, inp.D_bytes), dtype=np.uint8)

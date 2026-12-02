@@ -188,9 +188,9 @@ def test_step1_runs_group_init_only_when_the_plan_has_it(
         mode: str, variant: str, backend: str) -> None:
     """``avg_profiles`` and ``ini_params`` build ``group.mat``, which
     only step 2 reads; the profiles and the spatial mask always run.
-    On GPU the average is summed on device while the profile leaf
+    On both backends the average is summed while the profile leaf
     packs, so the accumulator it folds into exists only with the group
-    init."""
+    init, built for the step's backend."""
     pipe = _pipeline(_write_project(tmp_path, mode, variant, backend))
     calls: list[str] = []
     kwargs_of: dict[str, dict] = {}
@@ -223,13 +223,13 @@ def test_step1_runs_group_init_only_when_the_plan_has_it(
     pipe._run_step1_all_subjects()
 
     group_init = make_run_plan(mode, variant).run_step1_group_init
-    on_device = backend == "gpu" and group_init
     assert calls == (
-        (["make_avg_accumulator"] if on_device else [])
+        (["make_avg_accumulator"] if group_init else [])
         + ["generate_profiles"]
         + (["avg_profiles", "ini_params"] if group_init else [])
         + ["radius_mask"])
-    expected = accumulator if on_device else None
+    expected = accumulator if group_init else None
     assert kwargs_of["generate_profiles"]["avg_accumulator"] is expected
     if group_init:
+        assert kwargs_of["make_avg_accumulator"]["backend"] == backend
         assert kwargs_of["avg_profiles"]["accumulator"] is expected

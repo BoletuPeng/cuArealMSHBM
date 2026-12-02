@@ -24,9 +24,8 @@ import pytest
 
 cp = pytest.importorskip("cupy")
 
-from arealmshbm.data_io.profile_io import (  # noqa: E402
-    profile_path, write_subject_profile_tnd,
-)
+from arealmshbm.data_io.profile_io import profile_path  # noqa: E402
+from arealmshbm.data_io.tests._profile_fixture import write_binary_profile  # noqa: E402
 from arealmshbm.step2_em_iter_master import (  # noqa: E402
     Step2EmIterSession, Step2SparseSession,
 )
@@ -415,8 +414,8 @@ def test_ctor_propagates_a_reader_failure(tmp_path, monkeypatch, cache, fraction
     import arealmshbm.step2_em_iter_master.session_gpu as sg
     from arealmshbm.initialize_concentration import initialize_concentration
     inputs, _bm, _mtc, _bold, _g = _synthetic(7, tmp_path)
-    write_subject_profile_tnd(profile_path(tmp_path, "2"),
-                              np.zeros((1, N, D), dtype=np.uint8))
+    write_binary_profile(profile_path(tmp_path, "2"),
+                         np.zeros((1, N, D), dtype=np.uint8))
     monkeypatch.setattr(sg, "_HOST_CACHE_FRACTION", fraction)
     dim = D - 1
     with pytest.raises(ValueError, match="sub 2 packed shape"):

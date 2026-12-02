@@ -6,21 +6,21 @@ thresholded): fsaverage3 seeds against the fsaverage6 surface.
 For each (sub, sess): for every BOLD run, build a (K, V) seed-to-target
 correlation matrix (fp32 GEMM after a fused per-column zscore+L2-norm),
 average across runs, threshold the joint lh+rh sum at the top
-``threshold`` fraction (selection, not full sort), binarize and zero
-the medial wall. The step-1 pipeline stacks the per-session results
-into a per-subject ``(T, N, D)`` block and writes one ``.b2nd`` per
-subject via :mod:`arealmshbm.data_io.profile_io`.
+``threshold`` fraction (selection, not full sort), then binarize, zero
+the medial wall and bit-pack in one pass. Each session's packed
+``(N, ⌈D/8⌉)`` chunk is streamed into the subject's ``.b2nd``
+(:class:`arealmshbm.data_io.profile_io.SubjectProfileStreamWriter`) on
+both backends.
 
 The two paths are shaped differently, not backend-switched: the CPU
-one is per-session and returns arrays, the GPU one owns the whole
-subject and writes the file itself.
+one is per-session and returns the packed chunk, the GPU one owns the
+whole subject and writes the file itself.
 
 Public API:
     compute_profile_arrays(out_dir, sub, sess, threshold, bold_runs)
         — CPU only. numba ``@njit(parallel=True)`` kernels + numpy/MKL
           BLAS. Pure compute on one (sub, sess)'s decoded runs, returning
-          ``(lh_KxV_fp32, rh_KxV_fp32)``; the writer still owes the
-          transpose + packbits.
+          ``(packed_NxDb_uint8, D)``.
 
     generate_subject_profiles_gpu(project_dir, sub_id, sess_ids, ...)
     compute_subject_profiles_gpu(sessions, ...)
@@ -40,7 +40,7 @@ Reads:
         runner resolves them for both paths)
     <out_dir>/data_list/censor_list/sub<sub>_sess<sess>.txt (if present)
 
-Writer (caller-side, in the step-1 pipeline):
+Writes (CPU: the step-1 stage pipeline; GPU: the leaf itself):
     <out_dir>/profiles_raw/sub<sub>/sub<sub>.profile.b2nd
 
 Written by Boletu Peng <zesheng.peng.21@ucl.ac.uk>

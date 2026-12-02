@@ -88,9 +88,9 @@ void binarize_mwzero_pack_KV_to_VDb(
 
     unsigned int byte = 0u;
 
-    // MW vertex -> emit a zero byte. This enforces the writer-side
-    // contract _apply_mw_zero enforces on the host path, but in the
-    // packed-byte representation directly.
+    // MW vertex -> emit a zero byte: the .b2nd contract that MW rows
+    // are zero (the host twin, _kernels._binarize_mwzero_pack_kernel,
+    // does the same).
     if (mw_v[v] == 0u) {
         const int k_base = kb * 8;
         const int k_lim  = (k_base + 8 < K) ? (k_base + 8) : K;

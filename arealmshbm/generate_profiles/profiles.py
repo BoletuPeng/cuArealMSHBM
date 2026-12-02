@@ -1,10 +1,11 @@
 """profiles.py
 
 CPU supercall for per-session FC-profile generation. Takes one
-session's decoded BOLD runs and returns binarized top-fraction profile
-arrays. The caller
-(step-1 pipeline) routes the resulting arrays into the per-subject
-blosc2 ``.b2nd`` writer (:mod:`arealmshbm.data_io.profile_io`).
+session's decoded BOLD runs and returns the session's binarized
+top-fraction profile already bit-packed — the ``(N, ⌈K/8⌉)`` uint8
+chunk the per-subject ``.b2nd`` stores for that session. The caller
+(step-1 pipeline) streams it into
+:class:`arealmshbm.data_io.profile_io.SubjectProfileStreamWriter`.
 
 numba kernels in :mod:`._kernels`, called directly; no cupy anywhere on
 this path. The GPU path is a different shape entirely — one fused
@@ -17,7 +18,7 @@ Written by Boletu Peng <zesheng.peng.21@ucl.ac.uk>
 from __future__ import annotations
 
 from pathlib import Path
-from typing import List, NamedTuple, Optional
+from typing import List, NamedTuple, Optional, Sequence
 
 import numpy as np
 
@@ -25,44 +26,43 @@ from ..data_io.load_avg_mesh import load_avg_mesh
 from ._kernels import (
     _zscore_unit_norm_columns_kernel,
     _nan_to_zero_kernel,
-    _threshold_kernel,
+    _binarize_mwzero_pack_kernel,
+    exact_kth_smallest,
 )
 
 
-def _apply_mw_zero(lh_bin_KxV: np.ndarray, rh_bin_KxV: np.ndarray,
-                   lh_mars: np.ndarray, rh_mars: np.ndarray) -> None:
-    """Zero whole columns at medial-wall vertices, in place.
+def _pack_session_profile(lh_corr_KxV: np.ndarray, rh_corr_KxV: np.ndarray,
+                         threshold: np.float32,
+                         lh_mars: np.ndarray, rh_mars: np.ndarray,
+                         ) -> np.ndarray:
+    """Binarize one session's ``(K, V_h)`` correlations at ``threshold``
+    and pack them into the session's ``(V_lh + V_rh, ⌈K/8⌉)`` uint8 chunk.
 
-    Writer-side enforcement of the bitpacked ``.b2nd`` contract: rows
-    flagged ``MARS_label == 1`` (medial wall) MUST be zero in every
-    subject profile that step2 ``SubjectProfileLoader`` will consume.
-    Factored out of the supercall so the unit test in
-    ``tests/test_mw_clamp.py`` can exercise it without disk I/O; the
-    GPU leaf enforces the same contract inside
-    ``binarize_mwzero_pack_cupy``, in packed form.
+    Cell ``k`` of vertex ``v`` is ``corr[k, v] >= threshold``, stored as
+    bit ``(k & 7)`` of byte ``(k >> 3)`` in row ``v`` (lh rows first);
+    the padding bits past ``K`` are zero. Rows at ``MARS_label == 1``
+    (medial wall) are all-zero — the ``.b2nd`` contract step 2's
+    ``SubjectProfileLoader`` checks on load. The GPU leaf writes the same
+    bytes with ``binarize_mwzero_pack_cupy``.
 
-    Asserts strict equality between the (lh, rh) MARS_label sizes and
-    the bin column counts (``==``, not ``>=`` — an oversized
-    ``MARS_label`` would silently truncate to a wrong-vertex prefix).
+    ``MARS_label`` must have exactly ``V_h`` entries per hemisphere: an
+    oversized one would otherwise put the medial wall on a wrong-vertex
+    prefix.
     """
-    V_lh = int(lh_bin_KxV.shape[1])
-    V_rh = int(rh_bin_KxV.shape[1])
-    lh_mars_flat = np.asarray(lh_mars).ravel()
-    rh_mars_flat = np.asarray(rh_mars).ravel()
-    assert lh_mars_flat.size == V_lh, (
-        f"lh MARS_label.size={lh_mars_flat.size} != V_lh={V_lh}; "
-        f"mesh/BOLD mismatch?"
-    )
-    assert rh_mars_flat.size == V_rh, (
-        f"rh MARS_label.size={rh_mars_flat.size} != V_rh={V_rh}; "
-        f"mesh/BOLD mismatch?"
-    )
-    lh_mw_full = (lh_mars_flat == 1)
-    rh_mw_full = (rh_mars_flat == 1)
-    if lh_mw_full.any():
-        lh_bin_KxV[:, lh_mw_full] = 0.0
-    if rh_mw_full.any():
-        rh_bin_KxV[:, rh_mw_full] = 0.0
+    K, V_lh = lh_corr_KxV.shape
+    V_rh = int(rh_corr_KxV.shape[1])
+    mw = []
+    for hemi, mars, V in (("lh", lh_mars, V_lh), ("rh", rh_mars, V_rh)):
+        flat = np.asarray(mars).ravel()
+        if flat.size != V:
+            raise ValueError(
+                f"{hemi} MARS_label.size={flat.size} != V_{hemi}={V}; "
+                f"mesh/BOLD mismatch?")
+        mw.append((flat == 1).astype(np.uint8))
+    packed = np.empty((V_lh + V_rh, (K + 7) // 8), dtype=np.uint8)
+    _binarize_mwzero_pack_kernel(lh_corr_KxV, mw[0], threshold, packed[:V_lh])
+    _binarize_mwzero_pack_kernel(rh_corr_KxV, mw[1], threshold, packed[V_lh:])
+    return packed
 
 
 def _read_lines(p: Path) -> List[str]:
@@ -94,6 +94,31 @@ class _SessionInputs(NamedTuple):
 # levels are a prefix of its vertex list, so they are the first 642
 # vertices (10·4³ + 2) of each fsaverage6 hemisphere.
 N_SEED_VERTS = 642
+
+
+def subject_seed_and_mw():
+    """``(seed_idx, mw_mask, n_lh, n_rh)`` of the mesh.
+
+    ``seed_idx`` is the ``(K,) int64`` **global** column index into the
+    joint ``lh|rh`` axis: the first ``N_SEED_VERTS``
+    vertices of each hemi whose ``MARS_label == 2``, with the rh block
+    offset by ``n_lh``. ``mw_mask`` is ``(n_lh + n_rh,) uint8``, 1 at
+    ``MARS_label == 1`` (medial wall). The GPU leaf gathers its seeds
+    with it, and ``step1_runners.make_avg_accumulator`` sizes the
+    cohort sums from it on both backends (``K`` = the packed ``D``).
+    """
+    lh_mars = np.asarray(load_avg_mesh("lh", "inflated")
+                         ["MARS_label"]).ravel()
+    rh_mars = np.asarray(load_avg_mesh("rh", "inflated")
+                         ["MARS_label"]).ravel()
+    n_lh = int(lh_mars.shape[0])
+    n_rh = int(rh_mars.shape[0])
+    lh_seed = np.flatnonzero(lh_mars[:N_SEED_VERTS] == 2).astype(np.int64)
+    rh_seed = (np.flatnonzero(rh_mars[:N_SEED_VERTS] == 2).astype(np.int64)
+               + np.int64(n_lh))
+    seed_idx = np.concatenate([lh_seed, rh_seed])
+    mw = np.concatenate([(lh_mars == 1), (rh_mars == 1)]).astype(np.uint8)
+    return seed_idx, mw, n_lh, n_rh
 
 
 def _load_session_inputs(out_dir,
@@ -148,17 +173,18 @@ def top_fraction_rank(numel: int, fraction: float) -> int:
     return max(1, min(int(np.floor(numel * float(fraction) + 0.5)), numel))
 
 
-def _threshold_top_fraction(combined_corr: np.ndarray, fraction: float) -> np.float32:
+def _threshold_top_fraction(corrs: Sequence[np.ndarray],
+                            fraction: float) -> np.float32:
     """Threshold value at rank :func:`top_fraction_rank` in the
-    descending order — i.e. the cutoff that admits the top ``fraction``
-    of all (K, V) entries. O(N) introselect via ``np.partition``; no
-    full sort needed.
+    descending order over all entries of ``corrs`` jointly — the cutoff
+    that admits the top ``fraction`` of them. ``corrs`` are fp32
+    C-contiguous (the lh and rh ``(K, V_h)`` blocks), read in place by
+    :func:`._kernels.exact_kth_smallest`.
     """
-    flat = np.ascontiguousarray(combined_corr, dtype=np.float32).ravel()
-    numel = flat.size
+    numel = sum(int(c.size) for c in corrs)
     # k-th smallest = (numel-k)-th largest in ascending
     kth = numel - top_fraction_rank(numel, fraction)
-    return np.float32(np.partition(flat, kth)[kth])
+    return exact_kth_smallest(corrs, kth)
 
 
 def compute_profile_arrays(out_dir,
@@ -167,7 +193,7 @@ def compute_profile_arrays(out_dir,
                             threshold: float,
                             bold_runs,
                             ):
-    """Compute one (sub, sess) FC-profile array pair WITHOUT writing.
+    """Compute one (sub, sess) FC profile, bit-packed, WITHOUT writing.
 
     Parameters
     ----------
@@ -181,11 +207,11 @@ def compute_profile_arrays(out_dir,
 
     Returns
     -------
-    (lh_arr, rh_arr)
-        ``(K, V_h) fp32`` C-contig binarized FC-profile arrays with MW
-        columns already zeroed. The writer still owes the transpose +
-        packbits — cheap on host, so there is no win in pre-packing here
-        the way the GPU leaf does.
+    (packed, K)
+        ``packed`` is the session's ``(V_lh + V_rh, ⌈K/8⌉)`` uint8
+        C-contig chunk (see :func:`_pack_session_profile`), ready for
+        ``SubjectProfileStreamWriter.write_session``; ``K`` is the seed
+        count, the writer's ``D_unpacked``.
 
     CPU only; the GPU path is
     :func:`~arealmshbm.generate_profiles.profiles_subject_gpu.generate_subject_profiles_gpu`,
@@ -270,21 +296,10 @@ def compute_profile_arrays(out_dir,
     lh_corr_sum *= inv_n
     rh_corr_sum *= inv_n
 
-    combined = np.concatenate([lh_corr_sum, rh_corr_sum], axis=1)
-    t = _threshold_top_fraction(combined, threshold_f)
+    t = _threshold_top_fraction((lh_corr_sum, rh_corr_sum), threshold_f)
 
-    lh_bin_KxV = np.empty((K, V_lh), dtype=np.float32)
-    rh_bin_KxV = np.empty((K, V_rh), dtype=np.float32)
-    _threshold_kernel(lh_corr_sum, t, lh_bin_KxV)
-    _threshold_kernel(rh_corr_sum, t, rh_bin_KxV)
-
-    # Writer-side MW zero (pre-pack zero pass). YS-style BOLD
-    # preprocessing leaves signal at MW
-    # vertices, which the threshold→binarize can mark as 1; the
-    # bitpacked .b2nd contract + step2 SubjectProfileLoader require
-    # zero rows at MW vertices. The actual clamp + shape assertion live
-    # in ``_apply_mw_zero`` so a no-disk unit test can exercise the same
-    # code (the GPU leaf zeroes inside ``binarize_mwzero_pack_cupy``).
-    _apply_mw_zero(lh_bin_KxV, rh_bin_KxV, lh_mars, rh_mars)
-
-    return lh_bin_KxV, rh_bin_KxV
+    # YS-style BOLD preprocessing leaves signal at MW vertices, which
+    # the threshold can mark as 1; the pack zeroes those rows.
+    packed = _pack_session_profile(lh_corr_sum, rh_corr_sum, t,
+                                   lh_mars, rh_mars)
+    return packed, K

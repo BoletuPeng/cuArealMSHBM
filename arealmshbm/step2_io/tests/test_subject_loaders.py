@@ -26,10 +26,8 @@ from numba import njit, prange
 from arealmshbm.data_io.cohort import (
     backfill_cohort_json, read_cohort,
 )
-from arealmshbm.data_io.profile_io import (
-    profile_path,
-    write_subject_profile_tnd,
-)
+from arealmshbm.data_io.profile_io import profile_path
+from arealmshbm.data_io.tests._profile_fixture import write_binary_profile
 from arealmshbm.step2_io import (
     SubjectGradientLoader,
     SubjectProfileLoader,
@@ -93,7 +91,7 @@ def _build_b2nd_fixture(project_dir: Path, S: int, T: int, N: int, D: int):
     for s in range(1, S + 1):
         raw_TND = (rng.random((T, N, D)) < 0.1).astype(np.float32)
         p = profile_path(project_dir, str(s))
-        write_subject_profile_tnd(p, np.ascontiguousarray(raw_TND))
+        write_binary_profile(p, np.ascontiguousarray(raw_TND))
         raws.append(raw_TND)
     cohort = backfill_cohort_json(
         project_dir,
@@ -170,7 +168,7 @@ def test_profile_loader_rejects_a_subject_unlike_subject_1(
     _, cohort = _build_b2nd_fixture(tmp_path, S, T, N, D)
     rng = np.random.default_rng(11)
     other = (rng.random((sub2_T, N, sub2_D)) < 0.1).astype(np.float32)
-    write_subject_profile_tnd(
+    write_binary_profile(
         profile_path(tmp_path, "2"),
         np.ascontiguousarray(other))
 

@@ -585,9 +585,8 @@ def test_write_false_fills_packed_and_writes_nothing(tmp_path: Path):
 @_needs_e2e
 def test_a_compute_side_error_leaves_no_partial_b2nd(tmp_path: Path):
     """The streaming writer creates the frame BEFORE the first session
-    lands, so a mid-subject failure must take the file with it -- the
-    one-shot writer could never leave a truncated profile behind and
-    neither may this one."""
+    lands, so a mid-subject failure must take the file with it: no
+    truncated profile may be left behind."""
     sess = _write_subject(tmp_path, n_sess=3, seed=22)
     cl = tmp_path / "data_list" / "censor_list"
     cl.mkdir(parents=True, exist_ok=True)

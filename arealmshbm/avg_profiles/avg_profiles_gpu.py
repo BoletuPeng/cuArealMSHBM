@@ -23,9 +23,9 @@ Two ways in:
 
     ``avg_profiles_gpu(...)`` — disk-reading supercall, same
         signature/contract as the CPU twin. Decodes the per-subject
-        ``.b2nd`` set on host (blosc2 LZ4+bitshuffle has no GPU
-        counterpart), uploads one subject at a time into the same
-        accumulator, joins the writer, and DROPS the device
+        ``.b2nd`` files on host a few at a time (blosc2 LZ4+bitshuffle
+        has no GPU counterpart), uploads one subject at a time into the
+        same accumulator, joins the writer, and DROPS the device
         accumulators before returning (``lh_avg_dev`` / ``rh_avg_dev``
         are ``None``) so the caller's ``free_all_blocks()`` can reclaim
         them -- this entry point has no device-side consumer.
@@ -49,9 +49,9 @@ import numpy as np
 from ..data_io._background_write import BackgroundWriteHandle
 from .avg_profiles import (
     AvgProfilesResult,
+    _PackedAccumulatorBase,
     _avg_paths,
-    _discover_and_decode_subjects,
-    _hemi_vert_counts,
+    _fold_subjects_from_disk,
     _start_avg_npy_pair_async,
 )
 
@@ -182,86 +182,45 @@ def _pinned_host_buffer(shape: Tuple[int, int],
     return np.frombuffer(mem, dtype=dtype, count=n).reshape(shape)
 
 
-class PackedProfileAccumulator:
+class PackedProfileAccumulator(_PackedAccumulatorBase):
     """Device sums of set bits over every packed session fed to :meth:`add`.
 
-    ``lh`` / ``rh`` are the ``(V_lh, D)`` / ``(V_rh, D)`` fp32 sums and
-    ``n_pairs`` counts the (subject, session) slabs folded in. :meth:`add`
-    has the fused profile leaf's ``on_packed`` signature, so an instance
-    is handed straight to ``generate_subject_profiles_gpu(on_packed=acc.add)``
-    and every session is accumulated from the device slab the pack
-    kernel just wrote.
-
-    Session structure. Every subject feeds its ``num_sess`` sessions in
-    slot order ``0 .. num_sess-1`` -- the leaf's loop and the disk
-    path's -- so ``sess_index`` must equal ``n_pairs % num_sess`` at
-    every call: a subject that packs fewer or more sessions than the
-    cohort's ``num_sess`` is caught at the call that breaks the order,
-    not averaged in. ``n_subjects`` is the number of complete subjects.
+    ``lh`` / ``rh`` are the ``(V_lh, D)`` / ``(V_rh, D)`` fp32 sums.
+    :meth:`add` has the fused profile leaf's ``on_packed`` signature, so
+    an instance is handed straight to
+    ``generate_subject_profiles_gpu(on_packed=acc.add)`` and every
+    session is accumulated from the device slab the pack kernel just
+    wrote. Session order and numerics (the same bits as the host
+    twin, ``avg_profiles.HostPackedProfileAccumulator``): see
+    :class:`~arealmshbm.avg_profiles.avg_profiles._PackedAccumulatorBase`.
 
     Streams. The zero-fill is complete when the constructor returns,
     :meth:`add` launches on the stream current at the call (the leaf's
     compute stream) and the finalize waits for the whole device before
     scaling, so the feeder may use any stream. One feeder at a time:
-    ``n_pairs`` is a host counter and the kernel's ``+=`` is not atomic
-    across concurrent launches.
-
-    Numerics: identical to the CPU supercall. Every summand is exactly
-    0.0f or 1.0f and partial sums stay far below 2**24, so the fp32
-    accumulation is integer-exact and order-free -- folding a session in
-    the moment it is packed gives the same bits as the CPU's
-    subject-by-subject loop over the .b2nd files.
+    the kernel's ``+=`` is not atomic across concurrent launches.
     """
 
     def __init__(self, V_lh: int, V_rh: int, D: int, num_sess: int) -> None:
-        V_lh, V_rh, D, num_sess = int(V_lh), int(V_rh), int(D), int(num_sess)
-        if V_lh <= 0 or V_rh <= 0 or D <= 0 or num_sess <= 0:
-            raise ValueError(
-                f"PackedProfileAccumulator: V_lh={V_lh}, V_rh={V_rh}, D={D}, "
-                f"num_sess={num_sess} must all be positive")
-        self.V_lh, self.V_rh, self.D = V_lh, V_rh, D
-        self.num_sess = num_sess
-        self.D_bytes = (D + 7) // 8
-        self.lh = cp.zeros((V_lh, D), dtype=cp.float32)
-        self.rh = cp.zeros((V_rh, D), dtype=cp.float32)
+        super().__init__(V_lh, V_rh, D, num_sess)
+        self.lh = cp.zeros((self.V_lh, self.D), dtype=cp.float32)
+        self.rh = cp.zeros((self.V_rh, self.D), dtype=cp.float32)
         # ``cp.zeros`` is an asynchronous memset on the current stream; a
         # feeder on another, non-blocking stream could otherwise fold a
         # session in before the zeros land and lose it to them.
         cp.cuda.get_current_stream().synchronize()
-        self.n_pairs = 0
-        self._finalized = False
-
-    @property
-    def n_subjects(self) -> int:
-        """Complete subjects folded in so far (``n_pairs // num_sess``)."""
-        return self.n_pairs // self.num_sess
 
     def add(self, sess_index: int, packed_NDb_dev) -> None:
         """Fold one session's ``(V_lh + V_rh, ceil(D/8))`` uint8 device
         slab in, on the current stream. ``sess_index`` is the leaf's
         session slot and must be the one due next for the current
         subject."""
-        if self._finalized:
-            raise RuntimeError(
-                "PackedProfileAccumulator.add: the mean was already taken "
-                "(avg_profiles_from_accumulator); nothing can be added now")
-        due = self.n_pairs % self.num_sess
-        if int(sess_index) != due:
-            raise ValueError(
-                f"PackedProfileAccumulator.add: session slot {sess_index} "
-                f"arrived where {due} was due (subject {self.n_subjects + 1}, "
-                f"num_sess={self.num_sess}): every subject must feed sessions "
-                f"0..{self.num_sess - 1} in order")
         a = packed_NDb_dev
         if not isinstance(a, cp.ndarray):
             raise ValueError(
                 f"PackedProfileAccumulator.add: slab must be a cupy ndarray; "
-                f"got {type(a).__name__}")
-        if a.ndim != 2 or int(a.shape[0]) != self.V_lh + self.V_rh:
-            raise ValueError(
-                f"PackedProfileAccumulator.add: slab shape {tuple(a.shape)} "
-                f"!= (V_lh+V_rh, ceil(D/8)) = "
-                f"{(self.V_lh + self.V_rh, self.D_bytes)}")
+                f"got {type(a).__module__}.{type(a).__name__}")
+        self._admit(sess_index, a.shape)
         # dtype, byte width and contiguity are checked at the launch
         # boundary, on the lh half first -- the rh half shares them, so
         # nothing is folded in when they are wrong.
@@ -298,23 +257,8 @@ def avg_profiles_from_accumulator(
     (``lh_avg`` / ``rh_avg``, living in the pinned D2H buffer -- do not
     mutate before ``writer.wait()``), the device means, and the handle.
     """
-    if acc._finalized:
-        raise RuntimeError(
-            "avg_profiles_from_accumulator: the mean was already taken from "
-            "this accumulator; build a new one for another cohort")
-    if acc.n_pairs <= 0:
-        raise ValueError(
-            "avg_profiles_from_accumulator: no session was accumulated")
-    if acc.n_pairs % acc.num_sess != 0:
-        raise ValueError(
-            f"avg_profiles_from_accumulator: the last subject is incomplete "
-            f"({acc.n_pairs % acc.num_sess} of num_sess={acc.num_sess} "
-            f"sessions were folded in)")
-    V_lh, V_rh = _hemi_vert_counts()
-    if (V_lh, V_rh) != (acc.V_lh, acc.V_rh):
-        raise ValueError(
-            f"avg_profiles_from_accumulator: accumulator hemi sizes "
-            f"({acc.V_lh}, {acc.V_rh}) != the mesh's ({V_lh}, {V_rh})")
+    acc._check_mean("avg_profiles_from_accumulator")
+    V_lh, V_rh = acc.V_lh, acc.V_rh
     out_dir = Path(out_dir)
     if save:
         (out_dir / "profiles" / "avg_profile").mkdir(parents=True, exist_ok=True)
@@ -358,8 +302,9 @@ def avg_profiles_gpu(
     contract (file discovery, output paths); the only difference is
     that the per-vertex accumulator lives on device.
 
-    Disk-reading entry point: discovers + decodes the per-subject
-    ``.b2nd`` set, uploads one subject at a time into a
+    Disk-reading entry point: decodes the per-subject ``.b2nd`` files a
+    few at a time (``avg_profiles._iter_decoded_subjects``), uploads one
+    subject at a time into a
     :class:`PackedProfileAccumulator` and finishes through
     :func:`avg_profiles_from_accumulator`. The ``.npy`` pair write is
     joined before returning, so this call is synchronous
@@ -385,26 +330,12 @@ def avg_profiles_gpu(
       host copy of each hemi. It is released to cupy's pinned pool when
       the caller drops the result.
     """
-    num_sub = int(num_sub)
-    num_sess = int(num_sess)
     out_dir = Path(out_dir)
-    (out_dir / "profiles" / "avg_profile").mkdir(parents=True, exist_ok=True)
-
-    V_lh, V_rh = _hemi_vert_counts()
-
-    sub_paths, packed_arrs, T0, _N0, _D0_bytes, D0 = _discover_and_decode_subjects(
-        out_dir, num_sub, num_sess, V_lh, V_rh, verbose,
+    # One H2D per subject; peak device usage is one subject's slabs.
+    acc = _fold_subjects_from_disk(
+        out_dir, int(num_sub), int(num_sess), verbose,
+        PackedProfileAccumulator, cp.asarray,
     )
-
-    acc = PackedProfileAccumulator(V_lh, V_rh, D0, T0)
-    for (sub, _p), arr in zip(sub_paths, packed_arrs):
-        arr_dev = cp.asarray(arr)            # one H2D per subject
-        for t in range(T0):
-            acc.add(t, arr_dev[t])
-        del arr_dev                          # peak device usage: one subject
-        if verbose:
-            print(f"current subject:{sub}")
-
     res = avg_profiles_from_accumulator(acc, out_dir, save=True)
     res.writer.wait()
     # Drop the device accumulators: no consumer on this path, and the
