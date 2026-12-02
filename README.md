@@ -9,13 +9,18 @@
 parcellation from resting-state fMRI, ported end-to-end to Python with
 numba (CPU) and CuPy (GPU) backends. Validated at large scale (300+
 subjects, 1,800+ fMRI sessions) against the original MATLAB
-implementation. **v3.0.0** runs only the steps whose output the run
-reads: step 0, the gradient embedding, for gMSHBM alone — the one
-variant that reads it — and step 1's cohort average and `group.mat` in
-Mode B alone, where step 2 reads them. A cMSHBM or dMSHBM project no
-longer computes a gradient it never used, and its config drops the
-three step-0 keys (see *Upgrading a v2.5.0 project*); every result is
-bit-identical to v2.5.0's. Since v2.5.0 step 0's gradient has one
+implementation. **v3.1.0** streams step 1 on the `cpu` backend: the
+profile leaf packs each session as it computes it, and the cohort
+average folds the session in right away, so step 1's host memory no
+longer grows with the cohort — on 40 subjects its process peak falls
+from 7.47 GiB to 2.41 GiB and the step takes 98.3 s
+instead of 220.4 s; every result is bit-identical to v3.0.0's. Since
+v3.0.0 a run executes only the steps whose output it reads: step 0, the
+gradient embedding, for gMSHBM alone — the one variant that reads it —
+and step 1's cohort average and `group.mat` in Mode B alone, where
+step 2 reads them, so a cMSHBM or dMSHBM project no longer computes a
+gradient it never used (see *Upgrading a v2.5.0 project*). Since v2.5.0
+step 0's gradient has one
 on-disk form, the `.npy` pair, which closed a way for a project re-run
 in place to read the previous run's gradient. Since v2.4.0
 step 0's gradients reach step 3 through disk only — the driver no
@@ -112,7 +117,7 @@ pipeline runs **~170× faster** end-to-end.
 
 ## Status
 
-**This is the eighth release (v3.0.0)**, containing the CPU and GPU
+**This is the ninth release (v3.1.0)**, containing the CPU and GPU
 backends; the GPU backends for steps 2 and 3 are the candidate-set
 sessions, and step 3's covers all three variants. In large-scale validation — over **300 subjects
 and 1,800 fMRI sessions** to date — it shows alignment with the
@@ -142,7 +147,9 @@ predecessor's run-to-run band; v2.5.0 changes no computation (it removes
 a file format and its key); v3.0.0 changes none of the computations it
 still runs, and the tables below are gMSHBM, whose step sequence is the
 one measured (Mode A's step 1 no longer computes the cohort average and
-`group.mat`, which the Mode A rows include); so they stand — and each
+`group.mat`, which the Mode A rows include); v3.1.0 changes how step 1
+runs on `cpu`, not what it computes (the CPU column's step-1 figures
+predate it — see the notes under the two tables); so they stand — and each
 "total" is
 end-to-end driver wall time on a project with no caches (interpreter
 start and input validation included), with the numba and CuPy kernel
@@ -150,9 +157,10 @@ caches warm on disk. The label-agreement rows are carried over from the
 v1.0.0 measurements. The memory rows are measured on the v2.2.0 tree:
 host is the peak resident set of the driver process (except where a row
 names another process), device is the peak `nvidia-smi` usage above the
-idle desktop. Numerically, v3.0.0 reproduces v2.5.0, which reproduces
-v2.4.0, which reproduces v2.3.0, which reproduces v2.2.0: on the
-40-subject cohort below, steps 1–3 run on each of the four trees from
+idle desktop. Numerically, v3.1.0 reproduces v3.0.0, which reproduces
+v2.5.0, which reproduces v2.4.0, which reproduces v2.3.0, which
+reproduces v2.2.0: on the
+40-subject cohort below, steps 1–3 run on each of the five trees from
 the same step-0 output reproduce
 the packed profiles, cohort averages, spatial mask, `group.mat`, the
 trained prior and all 40 label files of the release before it bit for
@@ -196,6 +204,15 @@ of step 0's 2.8–3.2 s, because step 1's one-time GPU warm-up used to
 overlap step 0 and now falls inside step 1 (1.1–1.6 s → 2.3–3.0 s); that
 warm-up is paid once per run, so a cohort gets back nearly all of step 0
 — three subjects under Mode A cMSHBM went from 10.9 s to 5.9 s.
+
+On `cpu`, v3.1.0 makes step 1 pack each session in the profile leaf
+(see the Mode B note below). Measured on 2026-12-02, 3 alternating
+pairs of fresh single-subject runs of this table's configuration with
+every step on `cpu`, after a warm-up pair: end-to-end wall
+60.8–61.3 s on v3.0.0 and 55.2–56.3 s on v3.1.0, step 1
+9.9–10.0 s → 4.8–5.0 s, driver process peak 6.25 GiB →
+5.33 GiB; every artifact of every v3.1.0 run is bit-identical
+to v3.0.0's.
 
 Against v1.0.0 on the same machine and config, GPU step 0–3 compute
 drops **15.8 s → 3.9 s (4.1×)**: the step-0 Δ-stepping SSSP rewrite,
@@ -259,8 +276,15 @@ mode for cohorts that do not fit in VRAM keeps one subject on the device
 and, host RAM permitting, a host cache of the packed cohort. On
 `backend_step1: "gpu"` step 1 keeps no host copy of the packed cohort
 either, whatever its size: each session is folded into device sums as it
-is packed. The `cpu` backend's average reads every subject's `.b2nd`
-back into host memory.
+is packed. Since v3.1.0 the `cpu` backend does the same with host sums,
+and its profile leaf hands each session over already packed: on this
+cohort, step 1 on `cpu` (profiles, average, `group.mat`, spatial mask)
+took 220.4 s on v3.0.0 and 98.3 s on v3.1.0 in a process that
+runs step 1 alone, and that process's peak fell from 7.47 GiB to 2.41 GiB (2.40 GiB with 3
+and with 10 subjects: what stays is the decoded-BOLD prefetch window and
+the two `(V_h, D)` sums, whatever the cohort size). Every packed profile,
+both averages, the spatial mask and `group.mat` are bit-identical to
+v3.0.0's.
 
 **Against v1.0.0, on this same machine.** v1.0.0 published a step-2 pair of
 794.0 s (CPU) / 156.7 s (dense GPU); those were taken at `max_iter_inter=2`,
@@ -512,7 +536,7 @@ backends carry the preconditions below:
 | key | values | notes |
 |---|---|---|
 | `backend_step0` | `cpu`, `gpu` | GPU step 0 is not bit-reproducible run to run — the measured band is in [`docs/step0_flow_and_subgraphs.md`](docs/step0_flow_and_subgraphs.md). The key belongs to gMSHBM, as do the `step0` block and `n_grad_components`: a cMSHBM / dMSHBM config that carries one is rejected |
-| `backend_step1` | `cpu`, `gpu` | packed profiles, averages, spatial mask and `group.mat` labels are bit-identical either way; `group.mat`'s `mtc` / `epsil` agree to within a few fp64 ULP (fp64 reduction order); `gpu` ingests BOLD through nvCOMP (`nvidia-nvcomp-cu12` required) |
+| `backend_step1` | `cpu`, `gpu` | the spatial mask and `group.mat`'s labels are identical either way. The two backends' correlations differ in the last bits, so a profile bit that sits exactly at a session's threshold can flip: none for a single subject (sub-001); 79 of 2.3 × 10¹⁰ bits on the 40-subject cohort below (0–8 per subject, 10 subjects identical), which moves 79 of the 9.6 × 10⁷ average-profile entries by 1/240 and `group.mat`'s `mtc` by at most 2.6 × 10⁻⁵ (`epsil`: 7 × 10⁻¹⁰ relative). `gpu` ingests BOLD through nvCOMP (`nvidia-nvcomp-cu12` required) |
 | `backend_step2` | `cpu`, `gpu` | `gpu` is the candidate-set session: it needs K ≤ 512 and, for gMSHBM, ≤ 11,772 gradient components — any other shape is rejected at validation, so select `cpu` for it; `psutil` required. The key belongs to Mode B: a Mode A config that carries it is rejected |
 | `backend_step3` | `cpu`, `gpu` | `gpu` is the candidate-set session for gMSHBM, cMSHBM and dMSHBM; for gMSHBM / cMSHBM it needs a CUDA toolkit at `CUDA_PATH` plus a device that supports cooperative launch |
 
@@ -520,7 +544,25 @@ Design notes and the measured backend-vs-backend agreement are in
 [`docs/step2_sparse_design.md`](docs/step2_sparse_design.md) and
 [`docs/step3_sparse_design.md`](docs/step3_sparse_design.md).
 
-**Upgrading a v2.5.0 project.** A gMSHBM project needs no change: its
+**Upgrading a v3.0.0 project.** Nothing in a project changes:
+`pipeline_config.json`, `bold_inputs.json`, the `assets-v2` bundles and
+every artifact name are the same, the results are bit-identical, and a
+project directory written by v3.0.0 re-runs in place. Callers of the
+step-1 Python API: `make_avg_accumulator` takes a required `backend`
+and on `cpu` returns host sums
+(`arealmshbm.avg_profiles.avg_profiles.HostPackedProfileAccumulator`),
+which `run_generate_profiles(avg_accumulator=...)` and
+`run_avg_profiles(accumulator=...)` now take on `cpu` as well; the CPU
+leaf `compute_profile_arrays` returns the session's packed
+`(N, ⌈D/8⌉)` chunk and the seed count in place of the two fp32
+correlation blocks; `write_subject_profile_tnd` is gone
+(`SubjectProfileStreamWriter` writes a profile one packed session at a
+time); `subject_seed_and_mw` moved from
+`arealmshbm.generate_profiles.profiles_subject_gpu` to
+`arealmshbm.generate_profiles.profiles`.
+
+**Upgrading a v2.5.0 project.** The v3.0.0 note above applies. Beyond
+it, a gMSHBM project needs no change: its
 config, the files it reads and its results are the same, bit for bit. A
 cMSHBM or dMSHBM config loses three keys, and two kinds of run stop
 writing files that nothing read:
@@ -790,7 +832,7 @@ field, we extend our sincere greetings and deepest respect.
 
 [English](#english) | **简体中文**
 
-**CPU/GPU 加速的 Areal-MSHBM** —— 基于静息态 fMRI 的个体化皮层分区，以 numba（CPU）与 CuPy（GPU）双后端完成端到端的 Python 移植。已在大规模数据（300+ 名被试、1,800+ 个 fMRI session）上与原版 MATLAB 实现完成对照校验。**v3.0.0** 只运行其输出确实被读取的步骤：step 0（梯度嵌入）只为 gMSHBM 运行 —— 只有这个变体读取梯度；step 1 的队列平均 profile 与 `group.mat` 只在 Mode B 下计算 —— 只有 step 2 读取它们。cMSHBM 与 dMSHBM 项目不再计算自己从不使用的梯度，其配置也去掉了三个 step-0 配置键（见“从 v2.5.0 升级项目”）；所有结果与 v2.5.0 逐位相同。自 v2.5.0 起，step 0 的梯度在磁盘上只有一种形式，即 `.npy` 文件对，项目原地重跑时可能读到上一次运行的梯度的那条路径随之消失。自 v2.4.0 起，step 0 的梯度只经磁盘交给 step 3 —— 驱动器不再在 step 1、step 2 期间把每名被试的嵌入（每人 33 MB）留在主机内存里 —— 执行不到的代码、无人读取的输出与无人传入的参数也已删去。自 v2.3.0 起，表面方案固定在代码里 —— 在 fsaverage6 顶点上分区，RSFC 种子取 fsaverage3 顶点 —— 那些从来只有一个可用取值的配置键、文件名后缀与重建路径不复存在。自 v2.2.0 起，step 2 采用参考实现的初始化（带 `theta_num` 的软掩膜后验，两个后端相同）：在同一份输入上与参考实现自身的 step 2 对照，训练出的 gMSHBM 组先验一致率从 78.9 % 升至 94.1 %（dMSHBM：71.9 % → 81.2 %），速度与内存不变。自 v2.1.0 起，候选集 session 是 step 2 / step 3 唯一的 GPU 后端（step 3 覆盖全部三个变体），GPU 上的 BOLD 读入只走 nvCOMP，并且当位打包队列放得进显存时不在主机内存中保留它的副本：单被试从原始 BOLD 到分区结果，在一张笔记本 GPU 上端到端只需 **6.2 秒**；40 名被试的队列从原始 BOLD 经组先验训练到全部 40 份分区结果 **74.0–75.6 秒**完成（其中 step 2 组先验训练单独运行 16.5 秒）。
+**CPU/GPU 加速的 Areal-MSHBM** —— 基于静息态 fMRI 的个体化皮层分区，以 numba（CPU）与 CuPy（GPU）双后端完成端到端的 Python 移植。已在大规模数据（300+ 名被试、1,800+ 个 fMRI session）上与原版 MATLAB 实现完成对照校验。**v3.1.0** 让 `cpu` 后端上的 step 1 以流式运行：profile 叶节点在算出每个 session 时就将其位打包，队列平均也随即把这个 session 累加进去，因此 step 1 的主机内存不再随队列规模增长 —— 40 名被试时进程峰值从 7.47 GiB 降到 2.41 GiB，耗时从 220.4 s 降到 98.3 s；所有结果与 v3.0.0 逐位相同。自 v3.0.0 起，一次运行只执行其输出确实被读取的步骤：step 0（梯度嵌入）只为 gMSHBM 运行 —— 只有这个变体读取梯度；step 1 的队列平均 profile 与 `group.mat` 只在 Mode B 下计算 —— 只有 step 2 读取它们；因此 cMSHBM 与 dMSHBM 项目不再计算自己从不使用的梯度（见“从 v2.5.0 升级项目”）。自 v2.5.0 起，step 0 的梯度在磁盘上只有一种形式，即 `.npy` 文件对，项目原地重跑时可能读到上一次运行的梯度的那条路径随之消失。自 v2.4.0 起，step 0 的梯度只经磁盘交给 step 3 —— 驱动器不再在 step 1、step 2 期间把每名被试的嵌入（每人 33 MB）留在主机内存里 —— 执行不到的代码、无人读取的输出与无人传入的参数也已删去。自 v2.3.0 起，表面方案固定在代码里 —— 在 fsaverage6 顶点上分区，RSFC 种子取 fsaverage3 顶点 —— 那些从来只有一个可用取值的配置键、文件名后缀与重建路径不复存在。自 v2.2.0 起，step 2 采用参考实现的初始化（带 `theta_num` 的软掩膜后验，两个后端相同）：在同一份输入上与参考实现自身的 step 2 对照，训练出的 gMSHBM 组先验一致率从 78.9 % 升至 94.1 %（dMSHBM：71.9 % → 81.2 %），速度与内存不变。自 v2.1.0 起，候选集 session 是 step 2 / step 3 唯一的 GPU 后端（step 3 覆盖全部三个变体），GPU 上的 BOLD 读入只走 nvCOMP，并且当位打包队列放得进显存时不在主机内存中保留它的副本：单被试从原始 BOLD 到分区结果，在一张笔记本 GPU 上端到端只需 **6.2 秒**；40 名被试的队列从原始 BOLD 经组先验训练到全部 40 份分区结果 **74.0–75.6 秒**完成（其中 step 2 组先验训练单独运行 16.5 秒）。
 
 ---
 
@@ -823,13 +865,13 @@ cuArealMSHBM 用 Python 重新实现了全部四个流水线步骤（RSFC 梯度
 
 ## 项目状态
 
-**这是第八个发布版本（v3.0.0）**，包含 CPU 与 GPU 后端；step 2 与 step 3 的 GPU 后端即候选集 session，其中 step 3 覆盖全部三个变体。在迄今超过 **300 名被试、1,800 个 fMRI session** 的大规模校验中，它与原版实现的输出在数值所允许的极限水平上保持一致（逐顶点一致率约 98%；跨 BLAS/归约顺序边界的位级一致在数学上不可达），同时带来显著的速度与内存节约（见下方表格）。
+**这是第九个发布版本（v3.1.0）**，包含 CPU 与 GPU 后端；step 2 与 step 3 的 GPU 后端即候选集 session，其中 step 3 覆盖全部三个变体。在迄今超过 **300 名被试、1,800 个 fMRI session** 的大规模校验中，它与原版实现的输出在数值所允许的极限水平上保持一致（逐顶点一致率约 98%；跨 BLAS/归约顺序边界的位级一致在数学上不可达），同时带来显著的速度与内存节约（见下方表格）。
 
 项目仍在持续完善中。**所有预计算数据**（网格资产包、step-0 输入、预训练 HCP 组先验、空间掩膜）**将由带 GUI 的发行版（开发中）的安装程序部署。** 本源码版本刻意不包含这些资产 —— 安装程序部署的目录布局见 [`arealmshbm/data/README.md`](arealmshbm/data/README.md)。
 
 ## 基准测试
 
-所有数字均在同一台 Windows 11 笔记本上测得：RTX 5090 Laptop GPU（Blackwell，24 GB）、Python 3.13、numba 0.63.1、CuPy 13.6.0。MATLAB基线为 CBIG 参考流水线**并启用其编译 MEX 热路径**（`mtimesx`），在同一台机器上运行 —— 比典型集群节点更强的基线。下表中 cuArealMSHBM 的每一个**耗时**数字都在 v2.2.0 代码上测得（2026-11-02）—— v2.3.0 与 v2.4.0 都不改变任何数值结果，同一会话内的对比中两者的耗时都落在前一版的逐次波动范围之内；v2.5.0 不改动任何计算（只删去一种文件格式及其配置键）；v3.0.0 不改动它仍然运行的任何计算，而下面的表格都是 gMSHBM，其步骤序列就是当时测量的那一套（Mode A 的 step 1 不再计算队列平均 profile 与 `group.mat`，表中 Mode A 各行的数字包含这两项）；这些数字继续有效 —— 每一项"总计"均为无缓存项目上的端到端驱动器墙钟时间（含解释器启动与输入校验），numba 与 CuPy 的内核缓存在磁盘上已预热；标签一致率各行沿用 v1.0.0 的测量结果。内存各行在 v2.2.0 代码上实测：主机为驱动器进程的常驻内存峰值（表中另注进程者除外），设备为 `nvidia-smi` 相对空闲桌面的用量峰值。数值上，v3.0.0 与 v2.5.0 逐位相同，v2.5.0 与 v2.4.0、v2.4.0 与 v2.3.0、v2.3.0 与 v2.2.0 也都逐位相同：在下文的 40 被试队列上，分别用这四版代码从同一份 step-0 输出起运行 step 1–3，得到的位打包 profile、队列均值、空间掩膜、`group.mat`、训练出的组先验与全部 40 份标签文件都与前一版逐位相同。v2.2.0 则到 step 1 为止与 v2.1.0（后者与 v2.0.0 逐位相同）完全一致：在同一队列上，用 v2.2.0 代码从同一份 step-0 输出起运行 step 1–3，得到的位打包 profile、队列均值、空间掩膜与 `group.mat` 逐位相同；step 2 的组先验按设计有所不同（新的初始化，见下文"与参考实现的一致性"），其下游 40 份标签文件中有 9.4 % 的皮层顶点标签改变（逐被试 7.0–12.6 %）。
+所有数字均在同一台 Windows 11 笔记本上测得：RTX 5090 Laptop GPU（Blackwell，24 GB）、Python 3.13、numba 0.63.1、CuPy 13.6.0。MATLAB基线为 CBIG 参考流水线**并启用其编译 MEX 热路径**（`mtimesx`），在同一台机器上运行 —— 比典型集群节点更强的基线。下表中 cuArealMSHBM 的每一个**耗时**数字都在 v2.2.0 代码上测得（2026-11-02）—— v2.3.0 与 v2.4.0 都不改变任何数值结果，同一会话内的对比中两者的耗时都落在前一版的逐次波动范围之内；v2.5.0 不改动任何计算（只删去一种文件格式及其配置键）；v3.0.0 不改动它仍然运行的任何计算，而下面的表格都是 gMSHBM，其步骤序列就是当时测量的那一套（Mode A 的 step 1 不再计算队列平均 profile 与 `group.mat`，表中 Mode A 各行的数字包含这两项）；v3.1.0 改变的是 step 1 在 `cpu` 上的运行方式，而不是它的计算结果（CPU 一列中 step 1 的数字早于这一改动，见两张表下方的说明）；这些数字继续有效 —— 每一项"总计"均为无缓存项目上的端到端驱动器墙钟时间（含解释器启动与输入校验），numba 与 CuPy 的内核缓存在磁盘上已预热；标签一致率各行沿用 v1.0.0 的测量结果。内存各行在 v2.2.0 代码上实测：主机为驱动器进程的常驻内存峰值（表中另注进程者除外），设备为 `nvidia-smi` 相对空闲桌面的用量峰值。数值上，v3.1.0 与 v3.0.0 逐位相同，v3.0.0 与 v2.5.0、v2.5.0 与 v2.4.0、v2.4.0 与 v2.3.0、v2.3.0 与 v2.2.0 也都逐位相同：在下文的 40 被试队列上，分别用这五版代码从同一份 step-0 输出起运行 step 1–3，得到的位打包 profile、队列均值、空间掩膜、`group.mat`、训练出的组先验与全部 40 份标签文件都与前一版逐位相同。v2.2.0 则到 step 1 为止与 v2.1.0（后者与 v2.0.0 逐位相同）完全一致：在同一队列上，用 v2.2.0 代码从同一份 step-0 输出起运行 step 1–3，得到的位打包 profile、队列均值、空间掩膜与 `group.mat` 逐位相同；step 2 的组先验按设计有所不同（新的初始化，见下文"与参考实现的一致性"），其下游 40 份标签文件中有 9.4 % 的皮层顶点标签改变（逐被试 7.0–12.6 %）。
 
 ### Mode A —— 基于预训练先验的个体化分区
 
@@ -849,6 +891,8 @@ GPU 一列所用后端：`backend_step0` / `backend_step1` / `backend_step3` = `
 
 上表是 gMSHBM 的数字。cMSHBM 与 dMSHBM 从不读取梯度，因此自 v3.0.0 起它们的运行没有 step 0，也就不再花这一行的时间。以下数字测于 2026-11-29，当时 GPU 上另有任务在跑（所以各项耗时都高于上表，请看差值而不是绝对值）：在 `cpu` 上，不含 step 0 的单被试 Mode A 运行耗时 29.9 s（dMSHBM）与 43.8 s（cMSHBM），而 v2.5.0 还要另外在 step 0 上花 26.8 s 与 27.6 s。在 `gpu` 上，单被试 dMSHBM 交替运行五对：v2.5.0 为 8.1–9.7 s（中位数 8.9），v3.0.0 为 6.7–7.8 s（中位数 7.8）。单被试只收回了 step 0 的 2.8–3.2 s 中的约 1.1 s，因为 step 1 的一次性 GPU 预热原本与 step 0 重叠，现在落在 step 1 之内（1.1–1.6 s → 2.3–3.0 s）；这笔预热每次运行只付一次，所以队列能收回几乎全部的 step 0 —— Mode A cMSHBM 三名被试从 10.9 s 降到 5.9 s。
 
+在 `cpu` 上，v3.1.0 让 step 1 在 profile 叶节点内完成每个 session 的位打包（见下文 Mode B 的说明）。2026-12-02 测得：按上表配置、所有步骤都在 `cpu` 上，在一对预热运行之后交替运行 3 对全新进程的单被试运行，端到端墙钟时间 v3.0.0 为 60.8–61.3 s，v3.1.0 为 55.2–56.3 s；step 1 从 9.9–10.0 s 降到 4.8–5.0 s，驱动器进程峰值从 6.25 GiB 降到 5.33 GiB；每次 v3.1.0 运行的全部产物都与 v3.0.0 逐位相同。
+
 与 v1.0.0 相比（同一台机器、同一配置），GPU 上 step 0–3 的计算耗时从 **15.8 s 降至 3.9 s（4.1×）**，来自 step-0 的 Δ-stepping SSSP 重写、step-1 融合的整被试 GPU 叶子算子，以及 step-3 的候选集后端（均为 v2.0.0 引入）；v2.1.0 在保持这一耗时的同时去掉了 step 1 与 step 2（显存常驻缓存模式）在主机内存中保留的位打包 profile 副本，v2.2.0 到 v3.0.0 都没有改动 Mode A 的数值。6.2 s 的墙钟时间还额外包含约 1.0 s 的一次性包导入（Mode A 的最小输入检查为解析先验路径而载入 step-3 包）与约 0.6 s 的解释器启动 —— 这些是不随队列规模增长的固定开销。新进程中的重复运行稳定在 6.1–6.3 s；若 numba 缓存被删除，首次运行要多付约 7 s 的 JIT 编译；若 CuPy 内核缓存也被删除，则要先编译全部 GPU 内核（墙钟 31 s，每台机器一次）。
 
 ¹ 皮层顶点，剔除内侧壁。两个 Python 后端彼此的一致率为 98.21%。MATLAB↔Python 的位级一致本就不可达：残余分歧是多个良性来源叠加的结果——不同数值库之间的 BLAS 归约顺序差异（每个后端各有自己的数值噪声带，GPU 还存在小幅的逐次运行波动）、贝塞尔类函数所采用的不同数值路径（我们通过 `log I_ν` 的闭式解与渐近展开求值，经 mpmath 审计：CPU 上是 `arealmshbm/em_stop_criterion/_cdln.py`，设备上是 d = 3 的闭式解，两者的 fp32 输出由 `arealmshbm/em_stop_criterion/tests/test_cdln_d3_oracle.py` 钉为逐位相同），以及移植中少数几处与参考实现有意为之的细小实现差异。我们用于判断此类差异是否具有功能意义的四层评估框架见 `docs/precision_impact_analysis.md`。
@@ -864,7 +908,7 @@ GPU 一列所用后端：`backend_step0` / `backend_step1` / `backend_step3` = `
 | step 2 在 40 被试全队列下的设备内存 | **≈ 370–490 GB RAM**（预估²） | — | **峰值 5.6 GiB / 24 GB 显存** |
 | step 2 单独运行（独立的 `arealmshbm.step2_pipeline.profile` 进程）在 40 被试全队列下的主机内存 | （同上，≈ 370–490 GB²） | 11.1 GiB | **峰值 1.1 GiB** |
 
-step 2 的 GPU 一列取自 `gpu` 后端，即候选集 session（自 v2.0.0 起；v1.0.0 中占用该名字的稠密 CuPy 移植已不存在）。该数字为新进程中的单次运行（进程内的预热重复运行为 15.2 s）。CPU 一列同样是新进程中的单次运行、48 次 EM 迭代（v2.1.0 代码在同一形状上测得 2,945.6 s，v2.0.0 代码 2,638.7 s；三者的 CPU EM 内核代码相同，差异属于笔记本上一次 43–49 分钟全核运行的逐次波动）。初始化的改动不增加 step 2 的耗时：同一会话中用 v2.1.0 代码重跑独立的 GPU step 2，热运行为 15.0–15.1 s，v2.2.0 为 15.0–15.4 s，两者均为 48 次 EM 迭代；v2.1.0 发布时的 15.8 s / 14.1 s 是这台笔记本另一天的状态。全流程一行是三次生产运行（74.0、75.0 与 75.6 s）；最快的一次中 step 2 为 14.6 s，另有 step 0 40.4 s、step 1 8.4 s、step 3 8.1 s；最快与最慢两次相差 1.5 s，其中 step 0 占 0.8 s，step 1 与 step 3 各占 0.3 s，step 2 没有差别。主机内存一行自 v2.1.0 起列出，在独立的 step-2 进程中测得：在显存常驻缓存模式下（`eager_bitpacked`；`bold_cache_mode` 为 `auto` 时，只要位打包队列、session 的常驻状态与一段安全余量放得进空闲显存就选用它），session 不再在主机内存中保留位打包队列的副本 —— 每名被试直接解码进一个两槽页锁定环形缓冲并上传 —— 主机工作集因此不再随队列规模增长；在端到端驱动器运行中，自 v2.4.0 起 step 2 期间的进程峰值为 1.4 GiB，已接近独立进程的数字（v2.3.0 及之前为 2.7 GiB：驱动器当时还为 step 3 保留着整个队列的 step-0 梯度，40 名被试共 1.3 GB）；整次运行的主机内存峰值出现在 step 0，从 5.0–5.1 GiB 降到 4.3–4.4 GiB。放不进显存的队列走 `stream` 模式：设备上只保留一名被试，并在主机内存允许时在主机内存中缓存整个位打包队列。在 `backend_step1: "gpu"` 下，step 1 同样不在主机内存中保留位打包队列的副本，且与队列规模无关：每个 session 一打包就累加进设备端的求和。`cpu` 后端求平均时会把每名被试的 `.b2nd` 读回主机内存。
+step 2 的 GPU 一列取自 `gpu` 后端，即候选集 session（自 v2.0.0 起；v1.0.0 中占用该名字的稠密 CuPy 移植已不存在）。该数字为新进程中的单次运行（进程内的预热重复运行为 15.2 s）。CPU 一列同样是新进程中的单次运行、48 次 EM 迭代（v2.1.0 代码在同一形状上测得 2,945.6 s，v2.0.0 代码 2,638.7 s；三者的 CPU EM 内核代码相同，差异属于笔记本上一次 43–49 分钟全核运行的逐次波动）。初始化的改动不增加 step 2 的耗时：同一会话中用 v2.1.0 代码重跑独立的 GPU step 2，热运行为 15.0–15.1 s，v2.2.0 为 15.0–15.4 s，两者均为 48 次 EM 迭代；v2.1.0 发布时的 15.8 s / 14.1 s 是这台笔记本另一天的状态。全流程一行是三次生产运行（74.0、75.0 与 75.6 s）；最快的一次中 step 2 为 14.6 s，另有 step 0 40.4 s、step 1 8.4 s、step 3 8.1 s；最快与最慢两次相差 1.5 s，其中 step 0 占 0.8 s，step 1 与 step 3 各占 0.3 s，step 2 没有差别。主机内存一行自 v2.1.0 起列出，在独立的 step-2 进程中测得：在显存常驻缓存模式下（`eager_bitpacked`；`bold_cache_mode` 为 `auto` 时，只要位打包队列、session 的常驻状态与一段安全余量放得进空闲显存就选用它），session 不再在主机内存中保留位打包队列的副本 —— 每名被试直接解码进一个两槽页锁定环形缓冲并上传 —— 主机工作集因此不再随队列规模增长；在端到端驱动器运行中，自 v2.4.0 起 step 2 期间的进程峰值为 1.4 GiB，已接近独立进程的数字（v2.3.0 及之前为 2.7 GiB：驱动器当时还为 step 3 保留着整个队列的 step-0 梯度，40 名被试共 1.3 GB）；整次运行的主机内存峰值出现在 step 0，从 5.0–5.1 GiB 降到 4.3–4.4 GiB。放不进显存的队列走 `stream` 模式：设备上只保留一名被试，并在主机内存允许时在主机内存中缓存整个位打包队列。在 `backend_step1: "gpu"` 下，step 1 同样不在主机内存中保留位打包队列的副本，且与队列规模无关：每个 session 一打包就累加进设备端的求和。自 v3.1.0 起，`cpu` 后端以主机端的求和做同样的事，其 profile 叶节点交出的每个 session 已经位打包：在这个队列上，`cpu` 上的 step 1（profile、平均 profile、`group.mat`、空间掩膜）在只运行 step 1 的进程中，v3.0.0 耗时 220.4 s，v3.1.0 为 98.3 s，该进程的峰值从 7.47 GiB 降到 2.41 GiB（3 名与 10 名被试时同为 2.40 GiB：留下的只是解码后 BOLD 的预取窗口与两个 `(V_h, D)` 求和，与队列规模无关）。所有位打包 profile、两个平均 profile、空间掩膜与 `group.mat` 都与 v3.0.0 逐位相同。
 
 **与 v1.0.0 的同机对比。** v1.0.0 公布的 step 2 数字是 794.0 s（CPU）/ 156.7 s（稠密 GPU），但那是在 `max_iter_inter=2` —— 短跑基准的迭代上限 —— 下测得的，并非生产默认值 10，见 [`docs/step2_flow_and_subgraphs.md`](docs/step2_flow_and_subgraphs.md) 的 § Production-cohort walls。在 v2.0.0 代码上重跑同样的形状，`gpu` 后端为 **11.1 s**：比 v1.0.0 的 GPU 数字快 **14×**，比其 CPU 数字快 **72×**。其实测显存峰值在 `max_iter_inter=2` 与 `=10` 下**同为 6.7 GiB** —— 不随外层迭代数增长，因为候选集 session 只分配一次并全程复用。v1.0.0 的稠密 GPU 后端在同一形状下实测为 **21 GiB**，在 `inter=10` 时已溢出到主机内存；v2.0.0 将其移除，除了显存原因，也因为它的 fp32 清零（flush-to-zero）E-step 是两者中精度较低的一个。
 
@@ -979,13 +1023,15 @@ Mode A 读取 `<project>/priors/<variant>/beta<B>/Params_Final.mat`（dMSHBM 为
 | 配置项 | 可选值 | 说明 |
 |---|---|---|
 | `backend_step0` | `cpu`、`gpu` | GPU 版 step 0 不保证逐次运行的位级可复现，实测波动范围见 [`docs/step0_flow_and_subgraphs.md`](docs/step0_flow_and_subgraphs.md)。该键与 `step0` 块、`n_grad_components` 一样只属于 gMSHBM：cMSHBM / dMSHBM 配置里带其中任何一个都会被拒绝 |
-| `backend_step1` | `cpu`、`gpu` | 位打包 profile、平均 profile、空间掩膜与 `group.mat` 的标签在两个后端上逐位一致；`group.mat` 的 `mtc` / `epsil` 一致到几个 fp64 ULP 以内（fp64 归约顺序）；`gpu` 通过 nvCOMP 读入 BOLD（需要 `nvidia-nvcomp-cu12`） |
+| `backend_step1` | `cpu`、`gpu` | 空间掩膜与 `group.mat` 的标签在两个后端上相同。两个后端算出的相关系数在末位上有差异，因此恰好落在某个 session 阈值上的 profile 位可能翻转：单被试（sub-001）没有；下文 40 被试队列上为 2.3 × 10¹⁰ 位中的 79 位（每名被试 0–8 位，10 名被试完全相同），使平均 profile 的 9.6 × 10⁷ 个元素中的 79 个变化 1/240，`group.mat` 的 `mtc` 最多变化 2.6 × 10⁻⁵（`epsil` 相对变化 7 × 10⁻¹⁰）。`gpu` 通过 nvCOMP 读入 BOLD（需要 `nvidia-nvcomp-cu12`） |
 | `backend_step2` | `cpu`、`gpu` | `gpu` 即候选集 session：要求 K ≤ 512、gMSHBM 还要求梯度分量数 ≤ 11,772；其他形状在校验阶段即被拒绝，请为其选择 `cpu`；需要 `psutil`。该键只属于 Mode B：Mode A 配置里带它会被拒绝 |
 | `backend_step3` | `cpu`、`gpu` | `gpu` 即候选集 session，覆盖 gMSHBM、cMSHBM 与 dMSHBM；gMSHBM / cMSHBM 需要 `CUDA_PATH` 指向的 CUDA 工具包以及支持 cooperative launch 的设备 |
 
 设计说明与后端之间实测的一致性数据见 [`docs/step2_sparse_design.md`](docs/step2_sparse_design.md) 与 [`docs/step3_sparse_design.md`](docs/step3_sparse_design.md)。
 
-**从 v2.5.0 升级项目。** gMSHBM 项目不需要任何改动：配置、读取的文件与结果都逐位相同。cMSHBM 与 dMSHBM 的配置要删掉三个键，另有两类运行不再写出那些没有任何步骤读取的文件：
+**从 v3.0.0 升级项目。** 项目里的一切都不变：`pipeline_config.json`、`bold_inputs.json`、`assets-v2` 资产包与所有产物的文件名都相同，结果逐位相同，v3.0.0 写出的项目目录可以原地重跑。step 1 的 Python API 的调用方：`make_avg_accumulator` 新增必填参数 `backend`，在 `cpu` 上返回主机端求和（`arealmshbm.avg_profiles.avg_profiles.HostPackedProfileAccumulator`），`run_generate_profiles(avg_accumulator=...)` 与 `run_avg_profiles(accumulator=...)` 现在在 `cpu` 上也接受它；CPU 叶节点 `compute_profile_arrays` 返回该 session 位打包后的 `(N, ⌈D/8⌉)` 数据块与种子数，取代原先的两块 fp32 相关矩阵；`write_subject_profile_tnd` 已删除（`SubjectProfileStreamWriter` 按位打包后的 session 逐个写出 profile）；`subject_seed_and_mw` 从 `arealmshbm.generate_profiles.profiles_subject_gpu` 移到了 `arealmshbm.generate_profiles.profiles`。
+
+**从 v2.5.0 升级项目。** 上面 v3.0.0 的说明同样适用。此外，gMSHBM 项目不需要任何改动：配置、读取的文件与结果都逐位相同。cMSHBM 与 dMSHBM 的配置要删掉三个键，另有两类运行不再写出那些没有任何步骤读取的文件：
 
 - **cMSHBM / dMSHBM：从 `pipeline_config.json` 里删掉 `step0`（整个块）、`backend_step0` 与 `n_grad_components`。**只有 gMSHBM 读取 step 0 的梯度，因此这两个变体不再运行 step 0；仍带着其中任何一个键的配置会在任何文件写出之前被拒绝：`variant='dMSHBM' does not run step0; remove ['backend_step0', 'n_grad_components', 'step0']`。它们的标签不变（Mode A 与 Mode B、`cpu` 与 `gpu` 上都做了逐位核对）。这样的运行不写 `gradients/`，在 `cohort.json` 里把 `n_grad_components` 与每名被试的梯度路径记为 `null`，也不需要 `step0_inputs` 资产包。
 - **Mode A（所有变体）不再写出队列平均 profile 与 `group.mat`**（`profiles/avg_profile/{lh,rh}_avg_profile.npy`、`group/group.mat`）。它们是 step 2 的初始化，而 Mode A 不运行 step 2。Mode B 照旧写出。
